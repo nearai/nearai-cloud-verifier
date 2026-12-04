@@ -19,6 +19,10 @@ pnpm run model -- --model deepseek-ai/DeepSeek-V3.1
 pnpm run model -- --model deepseek-ai/DeepSeek-V3.1 --verify-tls
 ```
 
+Reports from AMD SEV-SNP models (`dstack_attestation`) are verified by `snp_verifier.ts`. Optional inputs:
+`--snp-min-tcb '<json or file>'` (env `SNP_MIN_TCB`) and `--snp-allowed-measurement <hex>` (repeatable, env
+`SNP_ALLOWED_MEASUREMENTS`). See the root README for what is checked.
+
 ### Chat Verification
 
 ```bash
@@ -54,12 +58,10 @@ pnpm run domain -- --model deepseek-ai/DeepSeek-V3.1
 ```typescript
 import {
   fetchReport,
-  checkTdxQuote,
-  checkReportData,
+  checkCpuTee,
   checkGpu,
   showSigstoreProvenance,
   AttestationReport,
-  IntelResult
 } from './model_verifier';
 import * as crypto from 'crypto';
 
@@ -69,9 +71,9 @@ const nonce = crypto.randomBytes(32).toString('hex');
 // Fetch attestation
 const report = await fetchReport('deepseek-ai/DeepSeek-V3.1', nonce);
 
-// Verify all components
-const intelResult = await checkTdxQuote(report.gateway_attestation!);
-checkReportData(report.gateway_attestation!, nonce, intelResult);
+// Verify all components. checkCpuTee picks Intel TDX or AMD SEV-SNP from the report,
+// verifies the evidence and its report_data binding, and fails closed on an unknown TEE.
+await checkCpuTee(report.gateway_attestation!, nonce);
 await checkGpu(report.model_attestations![0], nonce);
 await showSigstoreProvenance(report.gateway_attestation!);
 ```
@@ -81,6 +83,7 @@ await showSigstoreProvenance(report.gateway_attestation!);
 - 🔐 **TEE Attestation Verification** - Cryptographic proof of genuine hardware
 - 🛡️ **GPU TEE Verification** - NVIDIA H100/H200 attestation via NRAS
 - ✅ **Intel TDX Quote Validation** - Verify CPU TEE measurements
+- ✅ **AMD SEV-SNP Report Validation** - Certificate chain, report signature, policy and launch configuration (`snp_verifier.ts`)
 - 🔑 **ECDSA/Ed25519 Signature Verification** - Validate signed AI responses
 - 🔒 **TLS Certificate Binding** - Prove TLS cert is held inside the TEE
 - 📦 **Sigstore Provenance** - Container supply chain verification

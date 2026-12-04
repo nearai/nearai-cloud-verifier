@@ -16,6 +16,7 @@ New to the topic? [What is verifiable AI?](https://near.ai/verifiable-ai) explai
 - 🔐 **TEE Attestation Verification** - Cryptographic proof of genuine hardware
 - 🛡️ **GPU TEE Verification** - NVIDIA H100/H200 attestation via NRAS
 - ✅ **Intel TDX Quote Validation** - Verify CPU TEE measurements
+- ✅ **AMD SEV-SNP Report Validation** - Verify the AMD certificate chain, report signature, policy and launch configuration
 - 🔑 **ECDSA Signature Verification** - Validate signed AI responses
 - 📦 **Sigstore Provenance** - Container supply chain verification
 - 🌐 **Domain Verification** - Gateway TLS attestation vs live certificate (default)
@@ -27,7 +28,7 @@ New to the topic? [What is verifiable AI?](https://near.ai/verifiable-ai) explai
 
 ### Python
 - Python 3.10+
-- `requests`, `eth-account`, `dcap-qvl`, `cryptography`
+- `requests`, `eth-account`, `dcap-qvl`, `cryptography` (`cryptography` also verifies AMD SEV-SNP evidence)
 
 ### TypeScript
 - Node.js 20+
@@ -271,6 +272,75 @@ Checking Sigstore accessibility for container images...
 - ✅ **Nonce Freshness** - Prevents replay attacks
 - ✅ **Cryptographic Binding** - Signing key bound to hardware
 - ✅ **Container Provenance** - Verifies build supply chain
+
+## 🔴 AMD SEV-SNP Model Attestations
+
+Models may run on Intel TDX or on AMD SEV-SNP. The report tells the verifier which:
+
+| Report carries | CPU TEE | Verified by |
+| --- | --- | --- |
+| `dstack_attestation` (hex) describing `sev-snp` | AMD SEV-SNP | `py/snp_verifier.py`, `ts/snp_verifier.ts` |
+| `dstack_attestation` describing `tdx`, or `intel_quote` only | Intel TDX | existing TDX path (`dcap-qvl`) |
+| neither, or any other platform | unknown | **verification fails** |
+
+On SEV-SNP reports `intel_quote` is empty and `event_log` is `[]`. A present `dstack_attestation` is authoritative: if it is invalid the report fails, it never falls back to `intel_quote`. `dstack_attestation` is dstack's `Attest` output in SCALE V0 or MessagePack V1 encoding; both are decoded.
+
+### What is checked on SEV-SNP
+
+1. **Product** from the CPU family and model signed into the report (Milan, Genoa or Turin). Reports older than version 3 carry no CPUID and are refused.
+2. **Certificate chain** VCEK → ASK → ARK. The ARK of each product is pinned in the verifier (`py/snp_roots.py`, `ts/snp_roots.ts`); an ASK supplied by the guest or by AMD KDS is accepted only when the pinned ARK signs it. Signature algorithms are restricted to ECDSA/SHA-384 and RSASSA-PSS with SHA-384, and validity periods of all three certificates are checked.
+3. **Revocation**: AMD's current CRL for the product must be signed by the ARK, be within its validity window and not list the ASK.
+4. **Report signature** (ECDSA P-384/SHA-384) under the VCEK, and that the VCEK was issued for the report's chip id and reported TCB.
+5. **Guest policy**: debug disabled, no migration agent, VMPL 0, signed by an unmasked VCEK, and platform state consistent with the policy.
+6. **`report_data` binding**: the 64 bytes in the signed report must equal the `report_data` of the dstack attestation and then bind the signing address (or `SHA256(signing address ‖ TLS fingerprint)`) and the request nonce, by the same function the TDX path uses.
+7. **Launch configuration**: `HOST_DATA` must equal `SHA256("dstack-mr-config-v3:" ‖ 0x00 ‖ mr_config)`, so the `mr_config` document, and the compose hash in it, are bound by hardware. The `app_compose` shown in the report must hash to that compose hash.
+8. **TCB minimum** (optional input, below) and **approved launch measurements** (optional input, below).
+
+The NVIDIA GPU evidence is checked exactly as before, including on SEV-SNP reports; the payload's `arch` (for example `BLACKWELL`) is passed to NVIDIA unchanged.
+
+Certificates come from the report when the guest supplies them, otherwise from AMD KDS (`https://kdsintf.amd.com/vcek/v1`). The CRL is always read from KDS.
+
+### Inputs
+
+| Input | CLI flag | Environment | Meaning |
+| --- | --- | --- | --- |
+| Minimum TCB | `--snp-min-tcb '<json or file>'` | `SNP_MIN_TCB` | Per product, for example `{"milan":{"bootloader":4,"tee":0,"snp":22,"microcode":209}}`. The reported, committed and launch TCBs must all meet it; a product without an entry fails. Turin also needs `fmc`. Without it no minimum is enforced and the output says so. Take values from AMD's security bulletins. |
+| Approved measurements | `--snp-allowed-measurement HEX` (repeatable) | `SNP_ALLOWED_MEASUREMENTS` (comma-separated) | 48-byte launch measurements you computed or approved. Without it the measurement is printed but not compared. |
+
+```bash
+python3 py/model_verifier.py --model MODEL --snp-min-tcb min_tcb.json --snp-allowed-measurement <hex>
+pnpm run model -- --model MODEL --snp-min-tcb min_tcb.json --snp-allowed-measurement <hex>
+```
+
+Programmatic use takes the same inputs, and an injectable collateral fetch:
+
+```python
+from snp_verifier import SnpOptions, decode_dstack_attestation, verify_dstack_snp
+
+evidence = decode_dstack_attestation(report["dstack_attestation"])
+result = verify_dstack_snp(evidence, SnpOptions(min_tcb={"milan": {...}}, fetch=my_fetch))
+```
+
+```typescript
+import { decodeDstackAttestation, verifyDstackSnp } from './snp_verifier';
+
+const evidence = decodeDstackAttestation(report.dstack_attestation);
+const result = await verifyDstackSnp(evidence, { minTcb: { milan: { /* ... */ } }, fetch: myFetch });
+```
+
+Failures raise `SnpVerificationError` (and `UnsupportedTeeError` for an unknown TEE), and the command line exits non-zero.
+
+### Tests and fixtures
+
+```bash
+python3 -m unittest discover -s py -p 'test_*.py'
+pnpm test
+```
+
+No test contacts AMD KDS; collateral comes from the fixtures in `fixtures/snp/`:
+
+- Real AMD evidence (a Milan host): `dstack-sev-snp-attestation.json`, `sev_snp_attestation.bin`, `sev_snp_ask.pem`, `sev_snp_vcek.pem` and `amd-milan.crl`. The attestation and certificates are the test fixtures of the open-source dstack project (Apache-2.0); the CRL is AMD's published Milan revocation list. `{milan,genoa,turin}_cert_chain.pem` are the AMD roots that are pinned in the verifier. See `fixtures/snp/README.md`.
+- Synthetic evidence: `synthetic.json`, produced by `fixtures/snp/generate_synthetic.py` with throwaway keys (not AMD's) for the rejection paths real evidence cannot reach: policy bits, wrong chip or TCB, revoked ASK, stale CRL, tampered reports, Turin layout and binding failures.
 
 ## 🔑 Chat Verifier
 
@@ -542,7 +612,7 @@ The verifier filters `model_attestations` to find the entry matching the signatu
 ### You Must Trust
 
 - ✅ NVIDIA GPU vendor (H100/H200 TEE correctness)
-- ✅ Intel CPU vendor (TDX implementation)
+- ✅ Intel CPU vendor (TDX implementation) or AMD CPU vendor (SEV-SNP implementation), depending on the model's hardware
 
 ### You Do NOT Need to Trust
 

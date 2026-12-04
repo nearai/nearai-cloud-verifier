@@ -12,13 +12,27 @@ import {
   js_get_collateral,
 } from "@phala/dcap-qvl-node";
 
+import {
+  DstackEvidence,
+  SnpOptions,
+  SnpResult,
+  SnpVerificationError,
+  UnsupportedTeeError,
+  decodeDstackAttestation,
+  loadMinTcb,
+  verifyDstackSnp,
+} from './snp_verifier';
+
 const API_BASE = process.env.BASE_URL || "https://cloud-api.near.ai";
 const API_KEY = process.env.API_KEY || "";
 const GPU_VERIFIER_API = "https://nras.attestation.nvidia.com/v3/attest/gpu";
 const SIGSTORE_SEARCH_BASE = "https://search.sigstore.dev/?hash=";
 
 interface AttestationBaseInfo {
-  intel_quote: string;
+  // Intel TDX quote (hex). Empty on AMD SEV-SNP reports, which carry dstack_attestation instead.
+  intel_quote?: string;
+  // dstack Attest output (hex): AMD SEV-SNP evidence, or a TDX quote, in SCALE V0 or MessagePack V1.
+  dstack_attestation?: string;
   signing_address: string;
   signing_algo: string;
   // Optional: gateway attestations may omit GPU evidence entirely.
@@ -259,7 +273,7 @@ function signingAddressPadded32(signingAddress: string, signingAlgo: string): Bu
 }
 
 /**
- * Verify that TDX report data binds the signing address and request nonce.
+ * Verify that hardware report data (TDX or SEV-SNP) binds the signing address and request nonce.
  *
  * When attestation contains tls_cert_fingerprint (include_tls_fingerprint mode),
  * report_data[0..32] = SHA256(signing_address_bytes || fingerprint_bytes) and
@@ -272,7 +286,15 @@ function checkReportData(
   requestNonce: string,
   intelResult: IntelResult,
 ): ReportDataResult {
-  const reportData = reportDataBufferFromIntel(intelResult);
+  return checkReportDataBytes(attestation, requestNonce, reportDataBufferFromIntel(intelResult));
+}
+
+/** Same check on raw hardware report_data (64 bytes), from either TDX or SEV-SNP. */
+function checkReportDataBytes(
+  attestation: AttestationReport,
+  requestNonce: string,
+  reportData: Buffer,
+): ReportDataResult {
   const signingAlgo = (attestation.signing_algo || 'ecdsa').toLowerCase();
 
   const embeddedFirst32 = reportData.subarray(0, 32);
@@ -347,7 +369,7 @@ async function checkGpu(attestation: AttestationReport, requestNonce: string): P
 
 async function checkTdxQuote(attestation: AttestationBaseInfo): Promise<IntelResult> {
   try {
-    const rawQuote = Buffer.from(attestation.intel_quote, 'hex');
+    const rawQuote = Buffer.from(attestation.intel_quote ?? '', 'hex');
     const now = BigInt(Math.floor(Date.now() / 1000));
     const pccsUrl = "https://api.trustedservices.intel.com/tdx/certification/v4";
     const quoteCollateral = await js_get_collateral(pccsUrl, rawQuote);
@@ -510,6 +532,102 @@ function showCompose(attestation: AttestationBaseInfo, intelResult: IntelResult)
   console.log('mr_config matches compose hash:', mrConfig.toLowerCase().startsWith(expectedMrConfig.toLowerCase()));
 }
 
+type CpuTee =
+  | { tee: 'tdx'; intelQuote: string }
+  | { tee: 'sev-snp'; evidence: DstackEvidence };
+
+/**
+ * Decide which CPU TEE a report carries. Fails closed on anything unrecognised.
+ *
+ * A present dstack_attestation is authoritative: if it is invalid the report fails, it does
+ * not fall back to intel_quote.
+ */
+function selectCpuTee(attestation: AttestationBaseInfo): CpuTee {
+  if (Object.prototype.hasOwnProperty.call(attestation, 'dstack_attestation')) {
+    const evidence = decodeDstackAttestation(attestation.dstack_attestation);
+    if (evidence.platform === 'sev-snp') return { tee: 'sev-snp', evidence };
+    if (evidence.platform === 'tdx' && evidence.quote) return { tee: 'tdx', intelQuote: evidence.quote.toString('hex') };
+    throw new UnsupportedTeeError(`unsupported TEE platform '${evidence.platform}'`);
+  }
+  if (attestation.intel_quote) return { tee: 'tdx', intelQuote: attestation.intel_quote };
+  throw new UnsupportedTeeError('report carries no CPU TEE evidence (no dstack_attestation or intel_quote)');
+}
+
+/** Show the compose file and check it against the compose hash in the signed mr_config. */
+function showSnpCompose(attestation: AttestationBaseInfo, snpResult: SnpResult): { compose_matches: boolean | null } {
+  console.log('\nSEV-SNP launch configuration (HOST_DATA binds this document):');
+  console.log('  key provider:', snpResult.keyProvider);
+  console.log('  compose_hash (from verified report):', snpResult.composeHash);
+  const tcbInfo = parsedTcbInfo(attestation);
+  const appCompose = tcbInfo?.app_compose as string | undefined;
+  if (!appCompose) {
+    console.log('  no app_compose in report; compose hash not compared');
+    return { compose_matches: null };
+  }
+  console.log('\nDocker compose manifest attested by the enclave:');
+  console.log(JSON.parse(appCompose).docker_compose_file);
+  const composeHash = crypto.createHash('sha256').update(appCompose).digest('hex');
+  console.log('Compose sha256:', composeHash);
+  const matches = composeHash === snpResult.composeHash;
+  console.log('compose hash matches verified report:', matches);
+  if (!matches) {
+    throw new SnpVerificationError('app_compose does not match the compose hash in the verified report');
+  }
+  return { compose_matches: true };
+}
+
+interface CpuTeeResult {
+  tee: 'tdx' | 'sev-snp';
+  intelResult?: IntelResult;
+  snpResult?: SnpResult;
+}
+
+/**
+ * Verify the CPU TEE evidence and its report_data binding.
+ *
+ * Intel TDX reports keep the existing checks. AMD SEV-SNP reports are verified in full and
+ * throw SnpVerificationError on any failure.
+ */
+async function checkCpuTee(
+  attestation: AttestationReport,
+  requestNonce: string,
+  snpOptions?: SnpOptions,
+): Promise<CpuTeeResult> {
+  const selected = selectCpuTee(attestation);
+  if (selected.tee === 'tdx') {
+    console.log('\n🔐 Intel TDX quote');
+    const intelResult = await checkTdxQuote({ ...attestation, intel_quote: selected.intelQuote });
+    console.log('\n🔐 TDX report data');
+    checkReportData(attestation, requestNonce, intelResult);
+    return { tee: 'tdx', intelResult };
+  }
+
+  console.log('\n🔐 AMD SEV-SNP report');
+  const snpResult = await verifyDstackSnp(selected.evidence, snpOptions);
+  console.log('Product:', snpResult.product);
+  console.log('Launch measurement:', snpResult.measurement);
+  console.log('Chip id:', snpResult.chipId);
+  console.log('Reported TCB:', JSON.stringify(snpResult.reportedTcb));
+  if (snpResult.tcbFloorEnforced) {
+    console.log('TCB meets the configured minimum: true');
+  } else {
+    console.log('TCB minimum: not enforced (pass --snp-min-tcb to set one)');
+  }
+  if (snpResult.measurementAllowed === null) {
+    console.log('Launch measurement: not compared (pass --snp-allowed-measurement to pin it)');
+  } else {
+    console.log('Launch measurement is approved:', snpResult.measurementAllowed);
+  }
+  console.log('SEV-SNP report verified: true');
+
+  console.log('\n🔐 SEV-SNP report data');
+  const binding = checkReportDataBytes(attestation, requestNonce, snpResult.reportData);
+  if (!(binding.binds_address && binding.embeds_nonce)) {
+    throw new SnpVerificationError('report_data does not bind the signing address and request nonce');
+  }
+  return { tee: 'sev-snp', snpResult };
+}
+
 /**
  * Verify a single attestation.
  *
@@ -520,6 +638,7 @@ async function verifyAttestation(
   attestation: AttestationReport,
   requestNonce: string,
   verifyModel: boolean,
+  snpOptions?: SnpOptions,
 ): Promise<void> {
   console.log('🔐 Attestation');
 
@@ -528,18 +647,18 @@ async function verifyAttestation(
     console.log('\nSigning address:', attestation.signing_address);
   }
 
-  console.log('\n🔐 Intel TDX quote');
-  const intelResult = await checkTdxQuote(attestation);
-
-  console.log('\n🔐 TDX report data');
-  checkReportData(attestation, requestNonce, intelResult);
+  const cpu = await checkCpuTee(attestation, requestNonce, snpOptions);
 
   if (verifyModel) {
     console.log('\n🔐 GPU attestation');
     await checkGpu(attestation, requestNonce);
   }
 
-  showCompose(attestation, intelResult);
+  if (cpu.tee === 'tdx') {
+    showCompose(attestation, cpu.intelResult!);
+  } else {
+    showSnpCompose(attestation, cpu.snpResult!);
+  }
   await showSigstoreProvenance(attestation);
   checkComposeManagerActions(attestation as unknown as Record<string, unknown>);
 }
@@ -552,6 +671,7 @@ async function verifyGatewayTlsBinding(
   signingAddress: string,
   model: string,
   signingAlgo: string = 'ecdsa',
+  snpOptions?: SnpOptions,
 ): Promise<void> {
   const requestNonce = crypto.randomBytes(32).toString('hex');
   const report = await fetchReport(model, requestNonce, signingAlgo, true, signingAddress);
@@ -572,7 +692,35 @@ async function verifyGatewayTlsBinding(
   console.log('========================================');
   console.log('🔐 Gateway attestation (include_tls_fingerprint)');
   console.log('========================================');
-  await verifyAttestation(gateway, requestNonce, false);
+  await verifyAttestation(gateway, requestNonce, false, snpOptions);
+}
+
+/** Value following `flag` in argv, or undefined. */
+function argValue(args: string[], flag: string): string | undefined {
+  const i = args.indexOf(flag);
+  return i !== -1 && args[i + 1] ? args[i + 1] : undefined;
+}
+
+/** All values of a repeatable flag. */
+function argValues(args: string[], flag: string): string[] {
+  const values: string[] = [];
+  args.forEach((arg, i) => {
+    if (arg === flag && args[i + 1]) values.push(args[i + 1]);
+  });
+  return values;
+}
+
+/** Build SEV-SNP inputs from CLI values, falling back to SNP_MIN_TCB and SNP_ALLOWED_MEASUREMENTS. */
+function snpOptionsFromArgs(args: string[]): SnpOptions {
+  const minTcb = argValue(args, '--snp-min-tcb') ?? process.env.SNP_MIN_TCB;
+  let allowed = argValues(args, '--snp-allowed-measurement');
+  if (allowed.length === 0 && process.env.SNP_ALLOWED_MEASUREMENTS) {
+    allowed = process.env.SNP_ALLOWED_MEASUREMENTS.split(',').map((m) => m.trim()).filter(Boolean);
+  }
+  return {
+    minTcb: minTcb ? loadMinTcb(minTcb) : null,
+    allowedMeasurements: allowed.length > 0 ? allowed : null,
+  };
 }
 
 async function main(): Promise<void> {
@@ -580,6 +728,7 @@ async function main(): Promise<void> {
   const modelIndex = args.indexOf('--model');
   const model = modelIndex !== -1 && args[modelIndex + 1] ? args[modelIndex + 1] : 'deepseek-ai/DeepSeek-V3.1';
   const includeTls = args.includes('--verify-tls');
+  const snpOptions = snpOptionsFromArgs(args);
 
   const requestNonce = crypto.randomBytes(32).toString('hex');
   const report = await fetchReport(model, requestNonce, 'ecdsa', includeTls);
@@ -596,6 +745,7 @@ async function main(): Promise<void> {
     report.gateway_attestation,
     requestNonce,
     false,
+    snpOptions,
   );
 
   // Verify model attestations
@@ -610,7 +760,7 @@ async function main(): Promise<void> {
     console.log('\n\n\n========================================');
     console.log(`🔐 Model attestations: (#${idx})`);
     console.log('========================================');
-    await verifyAttestation(modelAttestation, requestNonce, true);
+    await verifyAttestation(modelAttestation, requestNonce, true, snpOptions);
   }
 
   // Top-level compose-manager attestation (present on model proxy responses)
@@ -619,7 +769,14 @@ async function main(): Promise<void> {
 
 // Run the main function if this file is executed directly
 if (require.main === module) {
-  main().catch(console.error);
+  main().catch((error) => {
+    if (error instanceof SnpVerificationError || error instanceof UnsupportedTeeError) {
+      console.error(`\nVERIFICATION FAILED: ${error.message}`);
+    } else {
+      console.error(error);
+    }
+    process.exitCode = 1;
+  });
 }
 
 export {
@@ -627,6 +784,11 @@ export {
   verifyGatewayTlsBinding,
   checkTdxQuote,
   checkReportData,
+  checkReportDataBytes,
+  checkCpuTee,
+  selectCpuTee,
+  showSnpCompose,
+  snpOptionsFromArgs,
   checkGpu,
   verifyAttestation,
   showSigstoreProvenance,
