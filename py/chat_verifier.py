@@ -13,9 +13,8 @@ from eth_account import Account
 from eth_account.messages import encode_defunct
 
 from model_verifier import (
-    check_report_data,
+    check_cpu_tee,
     check_gpu,
-    check_tdx_quote,
     show_sigstore_provenance,
     verify_gateway_tls_binding,
 )
@@ -61,8 +60,7 @@ def fetch_attestation_for(signing_address, model):
 
 async def check_attestation(signing_address, attestation, nonce):
     """Verify model attestation. TLS PEM binding lives in model_verifier.verify_gateway_tls_binding."""
-    intel_result = await check_tdx_quote(attestation)
-    check_report_data(attestation, nonce, intel_result)
+    await check_cpu_tee(attestation, nonce)
     check_gpu(attestation, nonce)
     show_sigstore_provenance(attestation)
 

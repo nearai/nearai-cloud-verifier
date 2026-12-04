@@ -10,9 +10,8 @@ import * as http from 'http';
 import { URL } from 'url';
 import { ethers } from 'ethers';
 import {
-  checkReportData,
+  checkCpuTee,
   checkGpu,
-  checkTdxQuote,
   showSigstoreProvenance,
   verifyGatewayTlsBinding,
   AttestationReport
@@ -133,11 +132,10 @@ async function fetchAttestationFor(signingAddress: string, model: string): Promi
 }
 
 /**
- * Verify model attestation (TDX + report data + GPU + sigstore). TLS PEM binding is handled in model_verifier.verifyGatewayTlsBinding.
+ * Verify model attestation (CPU TEE evidence + report data + GPU + sigstore). TLS PEM binding is handled in model_verifier.verifyGatewayTlsBinding.
  */
 async function checkAttestation(signingAddress: string, attestation: AttestationReport, nonce: string): Promise<void> {
-  const intelResult = await checkTdxQuote(attestation);
-  checkReportData(attestation, nonce, intelResult);
+  await checkCpuTee(attestation, nonce);
   await checkGpu(attestation, nonce);
   await showSigstoreProvenance(attestation);
 }
