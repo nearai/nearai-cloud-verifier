@@ -176,6 +176,26 @@ class CliInputs(unittest.TestCase):
         self.assertIsNone(opts.min_tcb)
         self.assertIsNone(opts.allowed_measurements)
 
+    def test_chat_verifier_forwards_env_snp_options(self):
+        import chat_verifier as cv
+
+        captured = {}
+
+        async def fake_check_cpu_tee(att, nonce, snp_options=None):
+            captured["snp_options"] = snp_options
+            return {"tee": "sev-snp", "intel_result": None, "snp_result": None}
+
+        env = {"SNP_MIN_TCB": '{"milan":{"snp":23}}', "SNP_ALLOWED_MEASUREMENTS": "aa,bb"}
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(cv, "check_cpu_tee", side_effect=fake_check_cpu_tee),
+            mock.patch.object(cv, "check_gpu"),
+            mock.patch.object(cv, "show_sigstore_provenance"),
+        ):
+            asyncio.run(cv.check_attestation("0x00", {}, "00" * 32))
+        self.assertEqual(captured["snp_options"].min_tcb, {"milan": {"snp": 23}})
+        self.assertEqual(captured["snp_options"].allowed_measurements, ["aa", "bb"])
+
 
 if __name__ == "__main__":
     unittest.main()

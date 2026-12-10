@@ -201,3 +201,28 @@ test('SEV-SNP inputs come from flags or the environment', () => {
     }
   }
 });
+
+test('chat_verifier enforces SNP options during checkAttestation', async () => {
+  const { checkAttestation } = await import('./chat_verifier');
+  const floor = { milan: { bootloader: 4, tee: 0, snp: 23, microcode: 209 } };
+  await rejects(
+    quietly(() => checkAttestation(ctx.signing_address, attestation(), ctx.nonce, options({ minTcb: floor }))),
+    /below/,
+    snp.SnpVerificationError,
+  );
+  const saved = { t: process.env.SNP_MIN_TCB, m: process.env.SNP_ALLOWED_MEASUREMENTS };
+  try {
+    process.env.SNP_MIN_TCB = '{not json';
+    delete process.env.SNP_ALLOWED_MEASUREMENTS;
+    await rejects(
+      quietly(() => checkAttestation(ctx.signing_address, attestation(), ctx.nonce)),
+      /JSON/i,
+      snp.SnpVerificationError,
+    );
+  } finally {
+    for (const [key, value] of [['SNP_MIN_TCB', saved.t], ['SNP_ALLOWED_MEASUREMENTS', saved.m]] as const) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});

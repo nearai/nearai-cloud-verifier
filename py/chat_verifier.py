@@ -16,6 +16,7 @@ from model_verifier import (
     check_cpu_tee,
     check_gpu,
     show_sigstore_provenance,
+    snp_options_from_args,
     verify_gateway_tls_binding,
 )
 
@@ -58,15 +59,19 @@ def fetch_attestation_for(signing_address, model):
     return attestation, nonce
 
 
-async def check_attestation(signing_address, attestation, nonce):
+async def check_attestation(signing_address, attestation, nonce, snp_options=None):
     """Verify model attestation. TLS PEM binding lives in model_verifier.verify_gateway_tls_binding."""
-    await check_cpu_tee(attestation, nonce)
+    if snp_options is None:
+        snp_options = snp_options_from_args()
+    await check_cpu_tee(attestation, nonce, snp_options)
     check_gpu(attestation, nonce)
     show_sigstore_provenance(attestation)
 
 
-async def verify_chat(chat_id, request_body, response_text, label, model, verify_tls=False):
+async def verify_chat(chat_id, request_body, response_text, label, model, verify_tls=False, snp_options=None):
     """Verify a chat completion signature and attestation."""
+    if snp_options is None:
+        snp_options = snp_options_from_args()
     request_hash = sha256_text(request_body)
     response_hash = sha256_text(response_text)
 
@@ -94,7 +99,7 @@ async def verify_chat(chat_id, request_body, response_text, label, model, verify
     print("Signature valid:", recovered.lower() == signing_address.lower())
 
     if verify_tls:
-        await verify_gateway_tls_binding(signing_address, model)
+        await verify_gateway_tls_binding(signing_address, model, snp_options=snp_options)
 
     attestation, nonce = fetch_attestation_for(signing_address, model)
     if not isinstance(attestation, dict) or attestation.get("error"):
@@ -102,10 +107,10 @@ async def verify_chat(chat_id, request_body, response_text, label, model, verify
         return
     print("\nAttestation signer:", attestation["signing_address"])
     print("Attestation nonce:", nonce)
-    await check_attestation(signing_address, attestation, nonce)
+    await check_attestation(signing_address, attestation, nonce, snp_options=snp_options)
 
 
-async def streaming_example(model, verify_tls=False):
+async def streaming_example(model, verify_tls=False, snp_options=None):
     body = {
         "model": model,
         "messages": [{"role": "user", "content": "Hello, how are you?"}],
@@ -129,10 +134,10 @@ async def streaming_example(model, verify_tls=False):
         if line.startswith("data: {") and chat_id is None:
             chat_id = json.loads(line[6:])["id"]
 
-    await verify_chat(chat_id, body_json, response_text, "Streaming example", model, verify_tls)
+    await verify_chat(chat_id, body_json, response_text, "Streaming example", model, verify_tls, snp_options=snp_options)
 
 
-async def non_streaming_example(model, verify_tls=False):
+async def non_streaming_example(model, verify_tls=False, snp_options=None):
     body = {
         "model": model,
         "messages": [{"role": "user", "content": "Hello, how are you?"}],
@@ -149,7 +154,7 @@ async def non_streaming_example(model, verify_tls=False):
 
     payload = response.json()
     chat_id = payload["id"]
-    await verify_chat(chat_id, body_json, response.text, "Non-streaming example", model, verify_tls)
+    await verify_chat(chat_id, body_json, response.text, "Non-streaming example", model, verify_tls, snp_options=snp_options)
 
 
 async def main():
@@ -160,15 +165,25 @@ async def main():
         action="store_true",
         help="Run gateway TLS PEM binding via model_verifier.verify_gateway_tls_binding",
     )
+    parser.add_argument(
+        "--snp-min-tcb",
+        help='AMD SEV-SNP minimum TCB: JSON or a JSON file (env SNP_MIN_TCB)',
+    )
+    parser.add_argument(
+        "--snp-allowed-measurement",
+        action="append",
+        help="approved AMD SEV-SNP launch measurement (48-byte hex); repeatable (env SNP_ALLOWED_MEASUREMENTS, comma-separated)",
+    )
     args = parser.parse_args()
 
     if not API_KEY:
         print("Error: API_KEY environment variable is required")
         return
+    snp_options = snp_options_from_args(args.snp_min_tcb, args.snp_allowed_measurement)
     if args.verify_tls:
         print("TLS PEM binding: model_verifier.verify_gateway_tls_binding (--verify-tls)")
-    await streaming_example(args.model, args.verify_tls)
-    await non_streaming_example(args.model, args.verify_tls)
+    await streaming_example(args.model, args.verify_tls, snp_options=snp_options)
+    await non_streaming_example(args.model, args.verify_tls, snp_options=snp_options)
 
 
 if __name__ == "__main__":
