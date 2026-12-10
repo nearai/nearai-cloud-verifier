@@ -10,13 +10,14 @@ import * as http from 'http';
 import { URL } from 'url';
 import { ethers } from 'ethers';
 import {
-  checkReportData,
+  checkCpuTee,
   checkGpu,
-  checkTdxQuote,
   showSigstoreProvenance,
+  snpOptionsFromArgs,
   verifyGatewayTlsBinding,
   AttestationReport
 } from './model_verifier';
+import { SnpOptions } from './snp_verifier';
 
 const API_KEY = process.env.API_KEY || '';
 const BASE_URL = process.env.BASE_URL || 'https://cloud-api.near.ai';
@@ -133,11 +134,16 @@ async function fetchAttestationFor(signingAddress: string, model: string): Promi
 }
 
 /**
- * Verify model attestation (TDX + report data + GPU + sigstore). TLS PEM binding is handled in model_verifier.verifyGatewayTlsBinding.
+ * Verify model attestation (CPU TEE evidence + report data + GPU + sigstore). TLS PEM binding is handled in model_verifier.verifyGatewayTlsBinding.
  */
-async function checkAttestation(signingAddress: string, attestation: AttestationReport, nonce: string): Promise<void> {
-  const intelResult = await checkTdxQuote(attestation);
-  checkReportData(attestation, nonce, intelResult);
+async function checkAttestation(
+  signingAddress: string,
+  attestation: AttestationReport,
+  nonce: string,
+  snpOptions?: SnpOptions,
+): Promise<void> {
+  const effectiveSnpOptions = snpOptions ?? snpOptionsFromArgs([]);
+  await checkCpuTee(attestation, nonce, effectiveSnpOptions);
   await checkGpu(attestation, nonce);
   await showSigstoreProvenance(attestation);
 }
@@ -153,7 +159,9 @@ async function verifyChat(
   label: string,
   model: string,
   verifyTls: boolean = false,
+  snpOptions?: SnpOptions,
 ): Promise<void> {
+  const effectiveSnpOptions = snpOptions ?? snpOptionsFromArgs([]);
   const requestHash = sha256Text(requestBody);
   const responseHash = sha256Text(responseText);
 
@@ -179,7 +187,7 @@ async function verifyChat(
   console.log('Signature valid:', recovered.toLowerCase() === signingAddress.toLowerCase());
 
   if (verifyTls) {
-    await verifyGatewayTlsBinding(signingAddress, model, 'ecdsa');
+    await verifyGatewayTlsBinding(signingAddress, model, 'ecdsa', effectiveSnpOptions);
   }
 
   const [attestation, nonce] = await fetchAttestationFor(signingAddress, model);
@@ -189,13 +197,17 @@ async function verifyChat(
   }
   console.log('\nAttestation signer:', attestation.signing_address);
   console.log('Attestation nonce:', nonce);
-  await checkAttestation(signingAddress, attestation, nonce);
+  await checkAttestation(signingAddress, attestation, nonce, effectiveSnpOptions);
 }
 
 /**
  * Streaming example
  */
-async function streamingExample(model: string, verifyTls: boolean = false): Promise<void> {
+async function streamingExample(
+  model: string,
+  verifyTls: boolean = false,
+  snpOptions?: SnpOptions,
+): Promise<void> {
   const body: ChatCompletionRequest = {
     model,
     messages: [{ role: 'user', content: 'Hello, how are you?' }],
@@ -275,7 +287,7 @@ async function streamingExample(model: string, verifyTls: boolean = false): Prom
           return;
         }
         try {
-          await verifyChat(chatId, bodyJson, responseText, 'Streaming example', model, verifyTls);
+          await verifyChat(chatId, bodyJson, responseText, 'Streaming example', model, verifyTls, snpOptions);
           resolve();
         } catch (error) {
           reject(error);
@@ -297,7 +309,11 @@ async function streamingExample(model: string, verifyTls: boolean = false): Prom
 /**
  * Non-streaming example
  */
-async function nonStreamingExample(model: string, verifyTls: boolean = false): Promise<void> {
+async function nonStreamingExample(
+  model: string,
+  verifyTls: boolean = false,
+  snpOptions?: SnpOptions,
+): Promise<void> {
   const body: ChatCompletionRequest = {
     model,
     messages: [{ role: 'user', content: 'Hello, how are you?' }],
@@ -317,7 +333,7 @@ async function nonStreamingExample(model: string, verifyTls: boolean = false): P
 
   const payload: ChatCompletionResponse = response;
   const chatId = payload.id;
-  await verifyChat(chatId, bodyJson, JSON.stringify(response), 'Non-streaming example', model, verifyTls);
+  await verifyChat(chatId, bodyJson, JSON.stringify(response), 'Non-streaming example', model, verifyTls, snpOptions);
 }
 
 /**
@@ -328,6 +344,7 @@ async function main(): Promise<void> {
   const modelIndex = args.indexOf('--model');
   const model = modelIndex !== -1 && args[modelIndex + 1] ? args[modelIndex + 1] : 'deepseek-ai/DeepSeek-V3.1';
   const verifyTls = args.includes('--verify-tls');
+  const snpOptions = snpOptionsFromArgs(args);
 
   if (!API_KEY) {
     console.log('Error: API_KEY environment variable is required');
@@ -338,8 +355,8 @@ async function main(): Promise<void> {
   if (verifyTls) {
     console.log('TLS PEM binding: handled in model_verifier.verifyGatewayTlsBinding (--verify-tls)');
   }
-  await streamingExample(model, verifyTls);
-  await nonStreamingExample(model, verifyTls);
+  await streamingExample(model, verifyTls, snpOptions);
+  await nonStreamingExample(model, verifyTls, snpOptions);
 }
 
 if (require.main === module) {

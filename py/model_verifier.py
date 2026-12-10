@@ -13,6 +13,17 @@ from hashlib import sha256
 
 import requests
 
+from snp_verifier import (
+    DstackEvidence,
+    SnpOptions,
+    SnpResult,
+    SnpVerificationError,
+    UnsupportedTeeError,
+    decode_dstack_attestation,
+    load_min_tcb,
+    verify_dstack_snp,
+)
+
 BASE_URL = os.environ.get("BASE_URL", "https://cloud-api.near.ai")
 API_KEY = os.environ.get("API_KEY", "")
 
@@ -127,7 +138,12 @@ def check_compose_manager_actions(report):
 
 
 def check_report_data(attestation, request_nonce, intel_result):
-    """Verify TDX report_data binds signing address and nonce.
+    """Verify TDX report_data binds signing address and nonce (see check_report_data_bytes)."""
+    return check_report_data_bytes(attestation, request_nonce, _report_data_bytes(intel_result))
+
+
+def check_report_data_bytes(attestation, request_nonce, report_data):
+    """Verify hardware report_data (TDX or SEV-SNP, 64 bytes) binds signing address and nonce.
 
     When attestation contains tls_cert_fingerprint (include_tls_fingerprint mode),
     report_data[0..32] = SHA256(signing_address_bytes || fingerprint_bytes) and
@@ -137,7 +153,6 @@ def check_report_data(attestation, request_nonce, intel_result):
 
     Returns dict with binds_address and embeds_nonce.
     """
-    report_data = _report_data_bytes(intel_result)
     signing_algo = attestation.get("signing_algo", "ecdsa").lower()
 
     embedded_first32 = report_data[:32]
@@ -350,7 +365,84 @@ def show_compose(attestation, intel_result):
     print("mr_config matches compose hash:", mr_config.lower().startswith(expected_mr_config.lower()))
 
 
-async def verify_attestation(attestation, request_nonce, verify_model=False):
+def select_cpu_tee(attestation):
+    """Decide which CPU TEE a report carries. Fails closed on anything unrecognised.
+
+    A present ``dstack_attestation`` is authoritative: if it is invalid the report fails, it
+    does not fall back to ``intel_quote``. Returns ("tdx", intel_quote_hex) or
+    ("sev-snp", DstackEvidence).
+    """
+    if "dstack_attestation" in attestation:
+        evidence = decode_dstack_attestation(attestation["dstack_attestation"])
+        if evidence.platform == "sev-snp":
+            return "sev-snp", evidence
+        if evidence.platform == "tdx":
+            return "tdx", evidence.quote.hex()
+        raise UnsupportedTeeError(f"unsupported TEE platform {evidence.platform!r}")
+    if attestation.get("intel_quote"):
+        return "tdx", attestation["intel_quote"]
+    raise UnsupportedTeeError("report carries no CPU TEE evidence (no dstack_attestation or intel_quote)")
+
+
+def show_snp_compose(attestation, snp_result):
+    """Show the compose file and check it against the compose hash in the signed mr_config."""
+    print("\nSEV-SNP launch configuration (HOST_DATA binds this document):")
+    print("  key provider:", snp_result.key_provider)
+    print("  compose_hash (from verified report):", snp_result.compose_hash)
+    tcb_info = _parsed_tcb_info(attestation) or {}
+    app_compose = tcb_info.get("app_compose")
+    if not app_compose:
+        print("  no app_compose in report; compose hash not compared")
+        return {"compose_matches": None}
+    print("\nDocker compose manifest attested by the enclave:")
+    print(json.loads(app_compose)["docker_compose_file"])
+    compose_hash = sha256(app_compose.encode()).hexdigest()
+    print("Compose sha256:", compose_hash)
+    matches = compose_hash == snp_result.compose_hash
+    print("compose hash matches verified report:", matches)
+    if not matches:
+        raise SnpVerificationError("app_compose does not match the compose hash in the verified report")
+    return {"compose_matches": True}
+
+
+async def check_cpu_tee(attestation, request_nonce, snp_options=None):
+    """Verify the CPU TEE evidence and its report_data binding.
+
+    Intel TDX reports keep the existing checks. AMD SEV-SNP reports are verified in full and
+    raise SnpVerificationError on any failure. Returns {"tee", "intel_result", "snp_result"}.
+    """
+    tee, evidence = select_cpu_tee(attestation)
+    if tee == "tdx":
+        print("\n🔐 Intel TDX quote")
+        intel_result = await check_tdx_quote({**attestation, "intel_quote": evidence})
+        print("\n🔐 TDX report data")
+        check_report_data(attestation, request_nonce, intel_result)
+        return {"tee": tee, "intel_result": intel_result, "snp_result": None}
+
+    print("\n🔐 AMD SEV-SNP report")
+    snp_result = verify_dstack_snp(evidence, snp_options)
+    print("Product:", snp_result.product)
+    print("Launch measurement:", snp_result.measurement)
+    print("Chip id:", snp_result.chip_id)
+    print("Reported TCB:", snp_result.reported_tcb)
+    if snp_result.tcb_floor_enforced:
+        print("TCB meets the configured minimum: True")
+    else:
+        print("TCB minimum: not enforced (pass --snp-min-tcb to set one)")
+    if snp_result.measurement_allowed is None:
+        print("Launch measurement: not compared (pass --snp-allowed-measurement to pin it)")
+    else:
+        print("Launch measurement is approved:", snp_result.measurement_allowed)
+    print("SEV-SNP report verified: True")
+
+    print("\n🔐 SEV-SNP report data")
+    binding = check_report_data_bytes(attestation, request_nonce, snp_result.report_data)
+    if not (binding["binds_address"] and binding["embeds_nonce"]):
+        raise SnpVerificationError("report_data does not bind the signing address and request nonce")
+    return {"tee": tee, "intel_result": None, "snp_result": snp_result}
+
+
+async def verify_attestation(attestation, request_nonce, verify_model=False, snp_options=None):
     """Verify the attestation.
 
     When attestation contains tls_cert_fingerprint (from include_tls_fingerprint),
@@ -363,22 +455,21 @@ async def verify_attestation(attestation, request_nonce, verify_model=False):
     if "signing_address" in attestation:
         print("\nSigning address:", attestation["signing_address"])
 
-    print("\n🔐 Intel TDX quote")
-    intel_result = await check_tdx_quote(attestation)
-
-    print("\n🔐 TDX report data")
-    check_report_data(attestation, request_nonce, intel_result)
+    cpu = await check_cpu_tee(attestation, request_nonce, snp_options)
 
     if verify_model:
         print("\n🔐 GPU attestation")
         check_gpu(attestation, request_nonce)
 
-    show_compose(attestation, intel_result)
+    if cpu["tee"] == "tdx":
+        show_compose(attestation, cpu["intel_result"])
+    else:
+        show_snp_compose(attestation, cpu["snp_result"])
     show_sigstore_provenance(attestation)
     check_compose_manager_actions(attestation)
 
 
-async def verify_gateway_tls_binding(signing_address, model, signing_algo="ecdsa"):
+async def verify_gateway_tls_binding(signing_address, model, signing_algo="ecdsa", snp_options=None):
     """Gateway-only verification with TLS fingerprint binding."""
     request_nonce = secrets.token_hex(32)
     report = fetch_report(model, request_nonce, signing_algo=signing_algo, include_tls=True, signing_address=signing_address)
@@ -397,15 +488,22 @@ async def verify_gateway_tls_binding(signing_address, model, signing_algo="ecdsa
     print("========================================")
     print("🔐 Gateway attestation (include_tls_fingerprint)")
     print("========================================")
-    await verify_attestation(gateway, request_nonce, verify_model=False)
+    await verify_attestation(gateway, request_nonce, verify_model=False, snp_options=snp_options)
 
 
-async def main() -> None:
-    parser = argparse.ArgumentParser(description="Verify NEAR AI Cloud TEE Attestation")
-    parser.add_argument("--model", default="deepseek-ai/DeepSeek-V3.1")
-    parser.add_argument("--verify-tls", action="store_true", help="Fetch with include_tls_fingerprint and verify TLS fingerprint binding on gateway")
-    args = parser.parse_args()
+def snp_options_from_args(min_tcb=None, allowed_measurements=None):
+    """Build SEV-SNP inputs from CLI values, falling back to SNP_MIN_TCB and SNP_ALLOWED_MEASUREMENTS."""
+    min_tcb = min_tcb or os.environ.get("SNP_MIN_TCB")
+    if not allowed_measurements and os.environ.get("SNP_ALLOWED_MEASUREMENTS"):
+        allowed_measurements = [m.strip() for m in os.environ["SNP_ALLOWED_MEASUREMENTS"].split(",") if m.strip()]
+    return SnpOptions(
+        min_tcb=load_min_tcb(min_tcb) if min_tcb else None,
+        allowed_measurements=allowed_measurements or None,
+    )
 
+
+async def run(args) -> None:
+    snp_options = snp_options_from_args(args.snp_min_tcb, args.snp_allowed_measurement)
     request_nonce = secrets.token_hex(32)
     report = fetch_report(args.model, request_nonce, signing_algo="ecdsa", include_tls=args.verify_tls)
 
@@ -414,7 +512,7 @@ async def main() -> None:
     print("========================================")
     gateway_attestation = report.get("gateway_attestation")
     if gateway_attestation:
-        await verify_attestation(gateway_attestation, request_nonce, verify_model=False)
+        await verify_attestation(gateway_attestation, request_nonce, verify_model=False, snp_options=snp_options)
 
     model_attestations = report.get("model_attestations", [])
     index = 0
@@ -423,10 +521,31 @@ async def main() -> None:
         print("\n\n\n========================================")
         print(f"🔐 Model attestations: (#{index})")
         print("========================================")
-        await verify_attestation(model_attestation, request_nonce, verify_model=True)
+        await verify_attestation(model_attestation, request_nonce, verify_model=True, snp_options=snp_options)
 
     # Top-level compose-manager attestation (present on model proxy responses)
     check_compose_manager_actions(report)
+
+
+async def main() -> None:
+    parser = argparse.ArgumentParser(description="Verify NEAR AI Cloud TEE Attestation")
+    parser.add_argument("--model", default="deepseek-ai/DeepSeek-V3.1")
+    parser.add_argument("--verify-tls", action="store_true", help="Fetch with include_tls_fingerprint and verify TLS fingerprint binding on gateway")
+    parser.add_argument(
+        "--snp-min-tcb",
+        help='AMD SEV-SNP minimum TCB: JSON or a JSON file, e.g. \'{"milan":{"bootloader":4,"tee":0,"snp":22,"microcode":209}}\' (env SNP_MIN_TCB)',
+    )
+    parser.add_argument(
+        "--snp-allowed-measurement",
+        action="append",
+        help="approved AMD SEV-SNP launch measurement (48-byte hex); repeatable (env SNP_ALLOWED_MEASUREMENTS, comma-separated)",
+    )
+    args = parser.parse_args()
+    try:
+        await run(args)
+    except (SnpVerificationError, UnsupportedTeeError) as e:
+        print(f"\nVERIFICATION FAILED: {e}")
+        raise SystemExit(1)
 
 if __name__ == "__main__":
     import asyncio
