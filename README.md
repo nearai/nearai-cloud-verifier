@@ -342,13 +342,16 @@ No test contacts AMD KDS; collateral comes from the fixtures in `fixtures/snp/`:
 - Real AMD evidence (a Milan host): `dstack-sev-snp-attestation.json`, `sev_snp_attestation.bin`, `sev_snp_ask.pem`, `sev_snp_vcek.pem` and `amd-milan.crl`. The attestation and certificates are the test fixtures of the open-source dstack project (Apache-2.0); the CRL is AMD's published Milan revocation list. `{milan,genoa,turin}_cert_chain.pem` are the AMD roots that are pinned in the verifier. See `fixtures/snp/README.md`.
 - Synthetic evidence: `synthetic.json`, produced by `fixtures/snp/generate_synthetic.py` with throwaway keys (not AMD's) for the rejection paths real evidence cannot reach: policy bits, wrong chip or TCB, revoked ASK, stale CRL, tampered reports, Turin layout and binding failures.
 
-## 📜 Allowlist Check (optional, Python)
+## 📜 Allowlist Check (optional, Python and TypeScript)
 
-`py/model_verifier.py` can compare what a deployment reports with a published allowlist file (JSON, `schema_version` 1). Without the flag nothing changes.
+`py/model_verifier.py` and `ts/model_verifier.ts` can compare what a deployment reports with a published allowlist file (JSON, `schema_version` 1). Without the flag nothing changes. Both implement the same checks and print the same result lines.
 
 ```bash
 python3 py/model_verifier.py --model MODEL --allowlist ./allowlist.json
 python3 py/model_verifier.py --model MODEL --allowlist https://example.com/allowlist.json   # env ALLOWLIST
+
+pnpm model --model MODEL --allowlist ./allowlist.json
+pnpm model --model MODEL --allowlist https://example.com/allowlist.json                      # env ALLOWLIST
 ```
 
 The file is always given by you, as a local path or an `https` URL; there is no default. Its `images`, `compose_files` and `os_images` maps hold entries with a `valid_from` time and an optional `revoked_at`. An entry is accepted when `valid_from <= now` and it has no `revoked_at` (or `now < revoked_at`). Each lookup prints one of: accepted, not listed, not yet valid, revoked.
@@ -363,12 +366,11 @@ Image names are canonicalized before lookup: lower case, a leading `docker.io/li
 
 **Not checked yet:**
 
-- OS image (`os_images`: kind, `mrtd`, `rtmr0` to `rtmr2`) and `app_id` against `keys.app_ids`. The lookups exist in `py/golden.py` (`Allowlist.check_os_image`, `Allowlist.check_app_id`) with hooks `check_allowlist_os_image` and `check_allowlist_app_id` in `model_verifier.py`, but the verifier does not read those values from the report yet, so the hooks are not called.
+- OS image (`os_images`: kind, `mrtd`, `rtmr0` to `rtmr2`) and `app_id` against `keys.app_ids`. The lookups exist in `py/golden.py` (`Allowlist.check_os_image`, `Allowlist.check_app_id`) and `ts/golden.ts` (`checkOsImage`, `checkAppId`) with hooks `check_allowlist_os_image` and `check_allowlist_app_id` in `py/model_verifier.py` (`checkAllowlistOsImage`, `checkAllowlistAppId` in `ts/model_verifier.ts`), but the verifiers do not read those values from the report yet, so the hooks are not called.
 - The KMS identity and event-log replay.
 - A `compose_up` limited to some `services` leaves the other services on the previously deployed version of that file; only the newest version of each file is checked.
-- The TypeScript verifier.
 
-Tests (offline, made-up values): `python3 -m unittest discover -s py -p 'test_golden.py'`.
+Tests (offline, made-up values): `python3 -m unittest discover -s py -p 'test_golden.py'` and `pnpm test` (`ts/golden.test.ts`).
 
 ## 🔑 Chat Verifier
 
