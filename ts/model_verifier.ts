@@ -22,6 +22,7 @@ import {
   loadMinTcb,
   verifyDstackSnp,
 } from './snp_verifier';
+import * as golden from './golden';
 
 const API_BASE = process.env.BASE_URL || "https://cloud-api.near.ai";
 const API_KEY = process.env.API_KEY || "";
@@ -532,6 +533,167 @@ function showCompose(attestation: AttestationBaseInfo, intelResult: IntelResult)
   console.log('mr_config matches compose hash:', mrConfig.toLowerCase().startsWith(expectedMrConfig.toLowerCase()));
 }
 
+/** Print one line per lookup; return the messages of those that were not accepted. */
+function printLookups(lookups: golden.Lookup[]): string[] {
+  const failures: string[] = [];
+  for (const lookup of lookups) {
+    if (lookup.accepted) {
+      console.log(`  ✓ ${lookup.message()}`);
+    } else {
+      console.log(`  ✗ ${lookup.message()}`);
+      failures.push(lookup.message());
+    }
+  }
+  return failures;
+}
+
+/** Every image@sha256 in the attested boot app_compose must be an accepted allowlist entry. */
+function checkAllowlistImages(allowlist: golden.Allowlist, attestation: AttestationBaseInfo): string[] {
+  console.log('\n🔐 Allowlist: images in the attested app_compose');
+  let composeText: string | undefined;
+  try {
+    const appCompose = parsedTcbInfo(attestation)?.app_compose as string | undefined;
+    composeText = appCompose ? JSON.parse(appCompose).docker_compose_file : undefined;
+  } catch {
+    composeText = undefined;
+  }
+  if (typeof composeText !== 'string' || !composeText) {
+    return printLookups([new golden.Lookup(golden.NOT_LISTED, 'attested app_compose', null, 'missing or unreadable')]);
+  }
+  const refs = golden.extractImageRefs(composeText);
+  if (refs.length === 0) {
+    return printLookups([new golden.Lookup(golden.NOT_LISTED, 'images in app_compose', null, 'none found')]);
+  }
+  return printLookups(refs.map(([name, digest]) => allowlist.image(name, digest)));
+}
+
+function actionsOf(cm: unknown): Array<Record<string, any>> {
+  const parsed = typeof cm === 'string' ? JSON.parse(cm) : cm;
+  const actions = parsed !== null && typeof parsed === 'object' ? (parsed as Record<string, any>).actions : undefined;
+  return (Array.isArray(actions) ? actions : []).filter((a) => a !== null && typeof a === 'object' && !Array.isArray(a));
+}
+
+/**
+ * Actions of the compose files that are deployed: per file, its last compose_up/compose_down,
+ * kept if it is a compose_up.
+ *
+ * A compose_up without a file name cannot be grouped and is returned as it is, so that it is reported.
+ */
+function deployedFiles(cm: unknown): Array<Record<string, any>> {
+  const last = new Map<unknown, Record<string, any>>();
+  for (const action of actionsOf(cm)) {
+    const name = action.action;
+    const hasFile = typeof action.file === 'string';
+    if (name === 'compose_up' && !hasFile) {
+      last.set(action, action);
+    } else if ((name === 'compose_up' || name === 'compose_down') && hasFile) {
+      last.delete(action.file);
+      last.set(action.file, action);
+    }
+  }
+  return [...last.values()].filter((a) => a.action === 'compose_up');
+}
+
+/** The image of the last compose_manager_started action must be an accepted allowlist entry. */
+function checkAllowlistManagerImage(allowlist: golden.Allowlist, cm: unknown): string[] {
+  let started: Array<Record<string, any>>;
+  try {
+    started = cm ? actionsOf(cm).filter((a) => a.action === 'compose_manager_started') : [];
+  } catch {
+    started = [];
+  }
+  if (started.length === 0) return [];
+  console.log('\n🔐 Allowlist: compose-manager image');
+  const image = started[started.length - 1].image;
+  if (typeof image !== 'string' || !image.includes('@sha256:')) {
+    return printLookups([new golden.Lookup(golden.NOT_LISTED, 'compose-manager image', null, 'no image@sha256 reported')]);
+  }
+  return printLookups([allowlist.image(image)]);
+}
+
+/** Check every deployed compose file: listed hash, matching download, listed images in it. */
+async function checkAllowlistComposeUp(
+  allowlist: golden.Allowlist,
+  cm: unknown,
+  fetchBytes?: golden.FetchBytes,
+  required: boolean = true,
+): Promise<string[]> {
+  console.log('\n🔐 Allowlist: deployed compose files');
+  let actions: Array<Record<string, any>>;
+  try {
+    actions = cm ? deployedFiles(cm) : [];
+  } catch {
+    actions = [];
+  }
+  if (actions.length === 0) {
+    if (!required) {
+      console.log('  no deployed compose file; nothing to check');
+      return [];
+    }
+    return printLookups([new golden.Lookup(golden.NOT_LISTED, 'deployed compose file', null, 'none reported')]);
+  }
+  const failures: string[] = [];
+  for (const action of actions) {
+    const { file: path, commit, file_sha256: fileHash } = action;
+    console.log(`  compose file ${typeof path === 'string' ? path : '(no file name)'}`);
+    if (!(typeof path === 'string' && typeof commit === 'string' && typeof fileHash === 'string')) {
+      failures.push(...printLookups([
+        new golden.Lookup(golden.MISMATCH, 'compose_up action', null, 'file, commit or file_sha256 missing; cannot be verified'),
+      ]));
+      continue;
+    }
+    const listed = allowlist.composeFile(fileHash);
+    failures.push(...printLookups([listed]));
+    if (!listed.accepted) continue;
+    const [body, download] = await golden.fetchComposeFile(listed.entry as golden.Entry, commit, path, fileHash, fetchBytes);
+    failures.push(...printLookups([download]));
+    if (body === null) continue;
+    const refs = golden.extractImageRefs(Buffer.from(body).toString('utf-8'));
+    if (refs.length === 0) {
+      failures.push(...printLookups([new golden.Lookup(golden.NOT_LISTED, 'images in compose file', null, 'none found')]));
+    } else {
+      failures.push(...printLookups(refs.map(([name, digest]) => allowlist.image(name, digest))));
+    }
+  }
+  return failures;
+}
+
+/** Checks of the compose-manager attestation: its own image, then every deployed compose file. */
+async function checkAllowlistActions(
+  allowlist: golden.Allowlist,
+  cm: unknown,
+  fetchBytes?: golden.FetchBytes,
+  required: boolean = true,
+): Promise<string[]> {
+  return [
+    ...checkAllowlistManagerImage(allowlist, cm),
+    ...(await checkAllowlistComposeUp(allowlist, cm, fetchBytes, required)),
+  ];
+}
+
+/**
+ * Hook, not called yet: the report fields parsed today do not expose these values.
+ * Call it with the OS image hash and the boot registers once they are read from a verified report.
+ */
+function checkAllowlistOsImage(
+  allowlist: golden.Allowlist,
+  kind: string,
+  osImageHash: string,
+  mrtd: string,
+  rtmr0: string,
+  rtmr1: string,
+  rtmr2: string,
+): string[] {
+  console.log('\n🔐 Allowlist: OS image');
+  return printLookups([allowlist.checkOsImage(kind, osImageHash, mrtd, rtmr0, rtmr1, rtmr2)]);
+}
+
+/** Hook, not called yet: the app id is not read from the report today. */
+function checkAllowlistAppId(allowlist: golden.Allowlist, kind: string, appId: string): string[] {
+  console.log('\n🔐 Allowlist: app id');
+  return printLookups([allowlist.checkAppId(kind, appId)]);
+}
+
 type CpuTee =
   | { tee: 'tdx'; intelQuote: string }
   | { tee: 'sev-snp'; evidence: DstackEvidence };
@@ -633,13 +795,18 @@ async function checkCpuTee(
  *
  * When attestation contains tls_cert_fingerprint (from include_tls_fingerprint),
  * report_data[0..32] = SHA256(signing_address || fingerprint) is verified automatically.
+ *
+ * With an allowlist, also checks the attested images (and, for model attestations, the
+ * deployed compose files). Returns the messages of the failed allowlist checks.
  */
 async function verifyAttestation(
   attestation: AttestationReport,
   requestNonce: string,
   verifyModel: boolean,
   snpOptions?: SnpOptions,
-): Promise<void> {
+  allowlist?: golden.Allowlist,
+  fetchBytes?: golden.FetchBytes,
+): Promise<string[]> {
   console.log('🔐 Attestation');
 
   console.log('Request nonce:', requestNonce);
@@ -661,6 +828,17 @@ async function verifyAttestation(
   }
   await showSigstoreProvenance(attestation);
   checkComposeManagerActions(attestation as unknown as Record<string, unknown>);
+
+  const failures: string[] = [];
+  if (allowlist) {
+    failures.push(...checkAllowlistImages(allowlist, attestation));
+    if (verifyModel) {
+      failures.push(
+        ...(await checkAllowlistActions(allowlist, (attestation as any).compose_manager_attestation, fetchBytes)),
+      );
+    }
+  }
+  return failures;
 }
 
 /**
@@ -725,6 +903,9 @@ function snpOptionsFromArgs(args: string[]): SnpOptions {
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
+  const allowlistSource = argValue(args, '--allowlist') ?? process.env.ALLOWLIST;
+  const allowlist = allowlistSource ? await golden.load(allowlistSource) : undefined;
+  const failures: string[] = [];
   const modelIndex = args.indexOf('--model');
   const model = modelIndex !== -1 && args[modelIndex + 1] ? args[modelIndex + 1] : 'deepseek-ai/DeepSeek-V3.1';
   const includeTls = args.includes('--verify-tls');
@@ -741,16 +922,18 @@ async function main(): Promise<void> {
   console.log('========================================');
   console.log('🔐 Gateway attestation');
   console.log('========================================');
-  await verifyAttestation(
+  failures.push(...await verifyAttestation(
     report.gateway_attestation,
     requestNonce,
     false,
     snpOptions,
-  );
+    allowlist,
+  ));
 
   // Verify model attestations
   if (!report.model_attestations) {
     console.log('No model attestations found');
+    finishAllowlist(failures);
     return;
   }
 
@@ -760,17 +943,28 @@ async function main(): Promise<void> {
     console.log('\n\n\n========================================');
     console.log(`🔐 Model attestations: (#${idx})`);
     console.log('========================================');
-    await verifyAttestation(modelAttestation, requestNonce, true, snpOptions);
+    failures.push(...await verifyAttestation(modelAttestation, requestNonce, true, snpOptions, allowlist));
   }
 
   // Top-level compose-manager attestation (present on model proxy responses)
   checkComposeManagerActions(report as unknown as Record<string, unknown>);
+  if (allowlist && report.compose_manager_attestation) {
+    failures.push(...await checkAllowlistActions(allowlist, report.compose_manager_attestation, undefined, false));
+  }
+  finishAllowlist(failures);
+}
+
+/** A failed allowlist check fails the run. */
+function finishAllowlist(failures: string[]): void {
+  if (failures.length > 0) {
+    throw new golden.AllowlistError(`${failures.length} allowlist check(s) failed`);
+  }
 }
 
 // Run the main function if this file is executed directly
 if (require.main === module) {
   main().catch((error) => {
-    if (error instanceof SnpVerificationError || error instanceof UnsupportedTeeError) {
+    if (error instanceof SnpVerificationError || error instanceof UnsupportedTeeError || error instanceof golden.AllowlistError) {
       console.error(`\nVERIFICATION FAILED: ${error.message}`);
     } else {
       console.error(error);
@@ -794,6 +988,13 @@ export {
   showSigstoreProvenance,
   showCompose,
   checkComposeManagerActions,
+  checkAllowlistImages,
+  checkAllowlistManagerImage,
+  checkAllowlistComposeUp,
+  checkAllowlistActions,
+  checkAllowlistOsImage,
+  checkAllowlistAppId,
+  deployedFiles,
   canonicalizeJson,
   AttestationBaseInfo,
   AttestationReport,
