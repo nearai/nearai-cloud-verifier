@@ -335,20 +335,43 @@ class Hooks(unittest.TestCase):
         self.assertEqual(len(failures), 1)
 
 
+def app_compose_text(compose_text=YAML):
+    return json.dumps({"docker_compose_file": compose_text})
+
+
+def bound_cm(actions=None, **overrides):
+    """A compose-manager attestation whose actions hash and report data are consistent."""
+    actions = actions if actions is not None else cm()["actions"]
+    canonical = json.dumps(actions, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    digest = sha256(canonical.encode()).hexdigest()
+    value = {"actions": actions, "actions_hash": digest, "report_data": digest + "00" * 32}
+    value.update(overrides)
+    return value
+
+
+def quote_for(compose_text=YAML, verified=True, mrconfig=None):
+    mr = mrconfig if mrconfig is not None else "01" + sha256(app_compose_text(compose_text).encode()).hexdigest() + "00" * 15
+    return {"quote": {"body": {"reportdata": "", "mrconfig": mr}}, "verified": verified}
+
+
 class Wiring(unittest.TestCase):
-    def verify(self, **kwargs):
-        att = {**tcb(YAML), "compose_manager_attestation": cm()}
+    def verify(self, tee="tdx", attestation=None, intel_result=None, snp_result=None, **kwargs):
+        att = attestation or {**tcb(YAML), "compose_manager_attestation": bound_cm()}
+        if attestation is None:
+            att["info"]["tcb_info"]["app_compose"] = app_compose_text()
         async def cpu(*a, **k):
-            return {"tee": "sev-snp", "intel_result": None, "snp_result": None}
+            return {"tee": tee, "intel_result": intel_result or quote_for(), "snp_result": snp_result}
         with (
             mock.patch.object(mv, "check_cpu_tee", side_effect=cpu),
             mock.patch.object(mv, "check_gpu"),
-            mock.patch.object(mv, "show_snp_compose"),
             mock.patch.object(mv, "show_sigstore_provenance"),
         ):
             with redirect_stdout(io.StringIO()) as out:
                 result = asyncio.run(mv.verify_attestation(att, "00", verify_model=True, **kwargs))
         return result, out.getvalue()
+
+    def graded(self, **kwargs):
+        return self.verify(allowlist=allowlist(), fetch=lambda url: YAML.encode(), **kwargs)
 
     def test_unchanged_without_allowlist(self):
         result, out = self.verify()
@@ -356,12 +379,62 @@ class Wiring(unittest.TestCase):
         self.assertNotIn("Allowlist", out)
 
     def test_with_allowlist(self):
-        result, out = self.verify(allowlist=allowlist(), fetch=lambda url: YAML.encode())
+        result, out = self.graded()
         self.assertEqual(result, [])
         self.assertIn("Allowlist: images", out)
         self.assertIn("Allowlist: deployed compose files", out)
         result, _ = self.verify(allowlist=allowlist(), fetch=lambda url: b"other")
         self.assertEqual(len(result), 1)
+
+    @staticmethod
+    def section(out, title):
+        return out.split(title, 1)[1].split("🔐", 1)[0]
+
+    def test_tdx_compose_not_bound_to_quote(self):
+        result, out = self.graded(intel_result=quote_for("other text"))
+        self.assertTrue(any("app_compose is not bound to the verified quote" in r for r in result))
+        self.assertNotIn("accepted", self.section(out, "Allowlist: images in the attested app_compose"))
+
+    def test_tdx_missing_or_unverified_mrconfig(self):
+        for quote in (quote_for(mrconfig=""), quote_for(verified=False)):
+            result, out = self.graded(intel_result=quote)
+            self.assertTrue(any("not bound to the verified quote" in r for r in result))
+            self.assertNotIn("accepted", self.section(out, "Allowlist: images in the attested app_compose"))
+
+    def test_actions_not_graded_when_hash_check_fails(self):
+        bad_hash = {**tcb(YAML), "compose_manager_attestation": bound_cm(actions_hash="00" * 32)}
+        bad_hash["info"]["tcb_info"]["app_compose"] = app_compose_text()
+        no_report_data = {**tcb(YAML), "compose_manager_attestation": bound_cm(report_data=None)}
+        no_report_data["info"]["tcb_info"]["app_compose"] = app_compose_text()
+        for att in (bad_hash, no_report_data):
+            result, out = self.graded(attestation=att)
+            self.assertTrue(any("not bound to the report data" in r for r in result))
+            self.assertNotIn("Allowlist: deployed compose files", out)
+            self.assertIn("✓ image example/app", out)  # the images were still graded: the compose is bound
+
+    def test_actions_missing_fails_when_required(self):
+        att = tcb(YAML)
+        att["info"]["tcb_info"]["app_compose"] = app_compose_text()
+        result, _ = self.graded(attestation=att)
+        self.assertTrue(any("not bound to the report data" in r for r in result))
+
+    def test_snp_compose_bound(self):
+        snp = mock.Mock(key_provider="k", compose_hash=sha256(app_compose_text().encode()).hexdigest())
+        result, out = self.graded(tee="sev-snp", snp_result=snp)
+        self.assertEqual(result, [])
+        self.assertIn("✓ image example/app", out)
+
+    def test_snp_without_app_compose_is_not_graded(self):
+        snp = mock.Mock(key_provider="k", compose_hash="00" * 32)
+        att = {"info": {"tcb_info": {}}, "compose_manager_attestation": bound_cm()}
+        result, out = self.graded(tee="sev-snp", snp_result=snp, attestation=att)
+        self.assertTrue(any("app_compose is not bound to the verified quote" in r for r in result))
+        self.assertNotIn("✓ image", out.split("Allowlist: deployed")[0])
+
+    def test_snp_mismatch_still_raises(self):
+        snp = mock.Mock(key_provider="k", compose_hash="00" * 32)
+        with self.assertRaises(mv.SnpVerificationError):
+            self.graded(tee="sev-snp", snp_result=snp)
 
     def test_run_exits_nonzero_on_failure(self):
         args = mock.Mock(model="m", verify_tls=False, snp_min_tcb=None, snp_allowed_measurement=None, allowlist="x.json")

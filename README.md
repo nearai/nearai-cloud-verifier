@@ -355,7 +355,7 @@ The file is always given by you, as a local path or an `https` URL; there is no 
 
 Image names are canonicalized before lookup: lower case, a leading `docker.io/library/` or `docker.io/` removed, and any `:tag` before `@sha256:` dropped.
 
-**Checked** (a failure exits non-zero):
+**Checked** (a failure exits non-zero). Only evidence that is bound to the verified quote is graded: the `app_compose` must match the quote's `mr_config` (TDX) or the compose hash of the verified report (SEV-SNP), and the compose-manager actions must match their hash and report data; otherwise the check fails and nothing from that evidence is reported as accepted.
 
 - every `image@sha256:...` in the attested `app_compose` of the gateway and of each model attestation is an accepted `images` entry;
 - for each model attestation, every compose file that the compose-manager attestation shows as deployed: per file name, its last `compose_up` or `compose_down` action decides; a file whose last action is `compose_down` is not deployed and is not checked. For each deployed file, its `file_sha256` is an accepted `compose_files` entry, the file downloaded from `raw.githubusercontent.com` (repository from the entry, `commit` and `file` from the action) hashes to `file_sha256`, and every image in it is an accepted `images` entry. A `compose_up` without `file_sha256` or `commit` fails the check;
