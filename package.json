@@ -15,7 +15,7 @@
     "test": "tsx --test ts/*.test.ts"
   },
   "dependencies": {
-    "@phala/dcap-qvl-node": "^0.3.3",
+    "@phala/dcap-qvl": "^0.7.5",
     "ed2curve": "^0.3.0",
     "ethers": "^5.7.2",
     "tweetnacl": "^1.0.3"
