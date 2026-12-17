@@ -35,7 +35,7 @@ New to the topic? [What is verifiable AI?](https://near.ai/verifiable-ai) explai
 - TypeScript 5.8+
 - `ethers` for cryptographic operations
 - `tsx` for TypeScript execution
-- `dcap-qvl-node` for verifying TDX quotes
+- `@phala/dcap-qvl` for verifying TDX quotes
 
 ## 🚀 Quick Start
 

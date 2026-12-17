@@ -7,10 +7,7 @@
 import * as crypto from 'crypto';
 import { Buffer } from 'buffer';
 
-import {
-  js_verify,
-  js_get_collateral,
-} from "@phala/dcap-qvl-node";
+import { getCollateralAndVerify, INTEL_PCS_URL } from '@phala/dcap-qvl';
 
 import {
   DstackEvidence,
@@ -370,52 +367,35 @@ async function checkGpu(attestation: AttestationReport, requestNonce: string): P
 async function checkTdxQuote(attestation: AttestationBaseInfo): Promise<IntelResult> {
   try {
     const rawQuote = Buffer.from(attestation.intel_quote ?? '', 'hex');
-    const now = BigInt(Math.floor(Date.now() / 1000));
-    const pccsUrl = "https://api.trustedservices.intel.com/tdx/certification/v4";
-    const quoteCollateral = await js_get_collateral(pccsUrl, rawQuote);
-    const rawResult: any = js_verify(rawQuote, quoteCollateral, now);
-
-    // Log full raw result similar to Python's to_json()
-    try {
-      console.log("TDX quote verification result:", JSON.stringify(rawResult, null, 2));
-    } catch (_) {
-      console.log("TDX quote verification result:", rawResult);
+    const result = await getCollateralAndVerify(rawQuote, INTEL_PCS_URL);
+    const report = result.report.asTd10();
+    if (!report) {
+      throw new Error('Expected a TDX report');
     }
 
-    // Extract report_data and mr_config_id if present (Python parity)
-    const td10 = rawResult && rawResult.report && rawResult.report.TD10 ? rawResult.report.TD10 : {};
-    const reportData: string = td10.report_data || '';
-    const mrConfig: string = td10.mr_config_id || '';
+    // Keep binary measurements readable in the CLI's JSON output.
+    console.log('TDX quote verification result:', JSON.stringify(
+      result,
+      (_, value) => value instanceof Uint8Array ? Buffer.from(value).toString('hex') : value,
+      2,
+    ));
 
-    // TDX status: UpToDate is ideal; OutOfDate still has valid quote crypto—do not fail verification
-    const TDX_STATUS_OK = new Set(['UpToDate', 'OutOfDate']);
-    const status: string | undefined = typeof rawResult?.status === 'string' ? rawResult.status : undefined;
-    const verifiedFromStatus = status ? TDX_STATUS_OK.has(status) : undefined;
-    const verified = verifiedFromStatus ?? Boolean(rawResult?.quote?.verified);
-    if (status === 'OutOfDate') {
-      // Quote still verifies; Intel marks OutOfDate when platform TCB is below
-      // current advisory baseline—not a cryptographic failure.
+    // OutOfDate still has a valid quote signature, as in the Python verifier.
+    const verified = result.status === 'UpToDate' || result.status === 'OutOfDate';
+    if (result.status === 'OutOfDate') {
       console.log('Intel TDX quote status: OutOfDate');
     }
+    console.log('Intel TDX quote verified:', verified);
 
-    const mapped: IntelResult = {
+    return {
       quote: {
         body: {
-          reportdata: reportData,
-          mrconfig: mrConfig,
+          reportdata: Buffer.from(report.reportData).toString('hex'),
+          mrconfig: Buffer.from(report.mrConfigId).toString('hex'),
         },
         verified,
-        message: rawResult?.message,
       },
-      message: rawResult?.message,
     };
-
-    console.log('Intel TDX quote verified:', mapped.quote.verified);
-    if (mapped.message) {
-      console.log('Intel TDX verifier message:', mapped.message);
-    }
-
-    return mapped;
   } catch (error) {
     console.error("Verification failed:", error);
     throw error;
