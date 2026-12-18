@@ -13,6 +13,7 @@ from hashlib import sha256
 
 import requests
 
+import golden
 from snp_verifier import (
     DstackEvidence,
     SnpOptions,
@@ -122,6 +123,7 @@ def check_compose_manager_actions(report):
     # Self-consistency check: actions_hash should match report_data[:32] from
     # compose-manager's response. NOT hardware-bound (quote not verified here).
     cm_report_data = cm.get("report_data")
+    binds_report_data = None
     if cm_report_data:
         try:
             report_data_bytes = bytes.fromhex(cm_report_data.removeprefix("0x"))
@@ -134,7 +136,7 @@ def check_compose_manager_actions(report):
         except ValueError as e:
             print("  could not decode compose-manager report_data:", e)
 
-    return {"actions_hash_valid": matches}
+    return {"actions_hash_valid": matches, "binds_report_data": binds_report_data}
 
 
 def check_report_data(attestation, request_nonce, intel_result):
@@ -347,7 +349,11 @@ def show_sigstore_provenance(attestation):
 
 
 def show_compose(attestation, intel_result):
-    """Display the Docker compose manifest and verify against mr_config from verified quote."""
+    """Display the Docker compose manifest and verify against mr_config from verified quote.
+
+    Returns True when '01' + sha256(app_compose) is the prefix of the quote's mr_config, False when
+    it is not, and None when the report has no app_compose.
+    """
     tcb_info = _parsed_tcb_info(attestation) or {}
     app_compose = tcb_info.get("app_compose")
     if not app_compose:
@@ -362,7 +368,149 @@ def show_compose(attestation, intel_result):
     mr_config = intel_result["quote"]["body"]["mrconfig"]
     print("mr_config (from verified quote):", mr_config)
     expected_mr_config = "01" + compose_hash
-    print("mr_config matches compose hash:", mr_config.lower().startswith(expected_mr_config.lower()))
+    matches = mr_config.lower().startswith(expected_mr_config.lower())
+    print("mr_config matches compose hash:", matches)
+    return matches
+
+
+def _print_lookups(lookups):
+    """Print one line per lookup; return the messages of those that were not accepted."""
+    failures = []
+    for lookup in lookups:
+        if lookup.accepted:
+            print(f"  ✓ {lookup.message()}")
+        else:
+            print(f"  ✗ {lookup.message()}")
+            failures.append(lookup.message())
+    return failures
+
+
+def check_allowlist_images(allowlist, attestation):
+    """Every image@sha256 in the attested boot app_compose must be an accepted allowlist entry."""
+    print("\n🔐 Allowlist: images in the attested app_compose")
+    try:
+        tcb_info = _parsed_tcb_info(attestation) or {}
+        app_compose = tcb_info.get("app_compose")
+        compose_text = json.loads(app_compose)["docker_compose_file"] if app_compose else None
+    except (ValueError, KeyError, TypeError):
+        compose_text = None
+    if not compose_text:
+        return _print_lookups([golden.Lookup(golden.NOT_LISTED, "attested app_compose", None, "missing or unreadable")])
+    refs = golden.extract_image_refs(compose_text)
+    if not refs:
+        return _print_lookups([golden.Lookup(golden.NOT_LISTED, "images in app_compose", None, "none found")])
+    return _print_lookups([allowlist.image(name, digest) for name, digest in refs])
+
+
+def _actions(cm):
+    if isinstance(cm, str):
+        cm = json.loads(cm)
+    actions = cm.get("actions") if isinstance(cm, dict) else None
+    return [a for a in actions or [] if isinstance(a, dict)]
+
+
+def deployed_files(cm):
+    """Actions of the compose files that are deployed: per file, its last compose_up/compose_down, kept if it is a compose_up.
+
+    A compose_up without a file name cannot be grouped and is returned as it is, so that it is reported.
+    """
+    last = {}
+    for action in _actions(cm):
+        name = action.get("action")
+        if name == "compose_up" and not isinstance(action.get("file"), str):
+            last[id(action)] = action
+        elif name in ("compose_up", "compose_down") and isinstance(action.get("file"), str):
+            last.pop(action["file"], None)
+            last[action["file"]] = action
+    return [a for a in last.values() if a.get("action") == "compose_up"]
+
+
+def check_allowlist_manager_image(allowlist, cm):
+    """The image of the last compose_manager_started action must be an accepted allowlist entry."""
+    try:
+        started = [a for a in _actions(cm) if a.get("action") == "compose_manager_started"] if cm else []
+    except ValueError:
+        started = []
+    if not started:
+        return []
+    print("\n🔐 Allowlist: compose-manager image")
+    image = started[-1].get("image")
+    if not isinstance(image, str) or "@sha256:" not in image:
+        return _print_lookups([golden.Lookup(golden.NOT_LISTED, "compose-manager image", None, "no image@sha256 reported")])
+    return _print_lookups([allowlist.image(image)])
+
+
+def check_allowlist_compose_up(allowlist, cm, fetch=None, required=True):
+    """Check every deployed compose file: listed hash, matching download, listed images in it."""
+    print("\n🔐 Allowlist: deployed compose files")
+    try:
+        actions = deployed_files(cm) if cm else []
+    except ValueError:
+        actions = []
+    if not actions:
+        if not required:
+            print("  no deployed compose file; nothing to check")
+            return []
+        return _print_lookups([golden.Lookup(golden.NOT_LISTED, "deployed compose file", None, "none reported")])
+    failures = []
+    for action in actions:
+        path, commit, file_hash = action.get("file"), action.get("commit"), action.get("file_sha256")
+        print(f"  compose file {path if isinstance(path, str) else '(no file name)'}")
+        if not (isinstance(path, str) and isinstance(commit, str) and isinstance(file_hash, str)):
+            failures += _print_lookups([golden.Lookup(golden.MISMATCH, "compose_up action", None, "file, commit or file_sha256 missing; cannot be verified")])
+            continue
+        listed = allowlist.compose_file(file_hash)
+        failures += _print_lookups([listed])
+        if not listed.accepted:
+            continue
+        body, download = golden.fetch_compose_file(listed.entry, commit, path, file_hash, fetch)
+        failures += _print_lookups([download])
+        if body is None:
+            continue
+        refs = golden.extract_image_refs(body.decode("utf-8", errors="replace"))
+        if not refs:
+            failures += _print_lookups([golden.Lookup(golden.NOT_LISTED, "images in compose file", None, "none found")])
+        else:
+            failures += _print_lookups([allowlist.image(name, digest) for name, digest in refs])
+    return failures
+
+
+def check_allowlist_actions(allowlist, cm, fetch=None, required=True):
+    """Checks of the compose-manager attestation: its own image, then every deployed compose file."""
+    return check_allowlist_manager_image(allowlist, cm) + check_allowlist_compose_up(allowlist, cm, fetch, required)
+
+
+def _print_not_bound(title, message):
+    print(f"\n🔐 {title}")
+    return _print_lookups([golden.Lookup(golden.MISMATCH, message, None, "not checked")])
+
+
+def check_allowlist_actions_if_bound(allowlist, cm, actions_result, fetch=None, required=True):
+    """Run the action checks only when the existing actions check passed for this attestation.
+
+    That check recomputes the actions hash and compares it with the report data of the
+    compose-manager response; both must hold. Otherwise the actions are not graded.
+    """
+    if not (actions_result and actions_result.get("actions_hash_valid") is True and actions_result.get("binds_report_data") is True):
+        if cm or required:
+            return _print_not_bound("Allowlist: compose-manager actions", "compose-manager actions are not bound to the report data")
+        return []
+    return check_allowlist_actions(allowlist, cm, fetch, required)
+
+
+def check_allowlist_os_image(allowlist, kind, os_image_hash, mrtd, rtmr0, rtmr1, rtmr2):
+    """Hook, not called yet: the report fields parsed today do not expose these values.
+
+    Call it with the OS image hash and the boot registers once they are read from a verified report.
+    """
+    print("\n🔐 Allowlist: OS image")
+    return _print_lookups([allowlist.check_os_image(kind, os_image_hash, mrtd, rtmr0, rtmr1, rtmr2)])
+
+
+def check_allowlist_app_id(allowlist, kind, app_id):
+    """Hook, not called yet: the app id is not read from the report today."""
+    print("\n🔐 Allowlist: app id")
+    return _print_lookups([allowlist.check_app_id(kind, app_id)])
 
 
 def select_cpu_tee(attestation):
@@ -442,11 +590,14 @@ async def check_cpu_tee(attestation, request_nonce, snp_options=None):
     return {"tee": tee, "intel_result": None, "snp_result": snp_result}
 
 
-async def verify_attestation(attestation, request_nonce, verify_model=False, snp_options=None):
+async def verify_attestation(attestation, request_nonce, verify_model=False, snp_options=None, allowlist=None, fetch=None):
     """Verify the attestation.
 
     When attestation contains tls_cert_fingerprint (from include_tls_fingerprint),
     report_data[0..32] = SHA256(signing_address || fingerprint) is verified automatically.
+
+    With an allowlist, also checks the attested images (and, for model attestations, the
+    deployed compose files). Returns the list of failed allowlist checks.
     """
     print("\n🔐 Attestation")
 
@@ -462,11 +613,24 @@ async def verify_attestation(attestation, request_nonce, verify_model=False, snp
         check_gpu(attestation, request_nonce)
 
     if cpu["tee"] == "tdx":
-        show_compose(attestation, cpu["intel_result"])
+        intel_result = cpu["intel_result"]
+        compose_bound = show_compose(attestation, intel_result) is True and bool(intel_result and intel_result.get("verified") is True)
     else:
-        show_snp_compose(attestation, cpu["snp_result"])
+        compose_bound = show_snp_compose(attestation, cpu["snp_result"]).get("compose_matches") is True
     show_sigstore_provenance(attestation)
-    check_compose_manager_actions(attestation)
+    actions_result = check_compose_manager_actions(attestation)
+
+    failures = []
+    if allowlist is not None:
+        if compose_bound:
+            failures += check_allowlist_images(allowlist, attestation)
+        else:
+            failures += _print_not_bound("Allowlist: images in the attested app_compose", "app_compose is not bound to the verified quote")
+        if verify_model:
+            failures += check_allowlist_actions_if_bound(
+                allowlist, attestation.get("compose_manager_attestation"), actions_result, fetch
+            )
+    return failures
 
 
 async def verify_gateway_tls_binding(signing_address, model, signing_algo="ecdsa", snp_options=None):
@@ -503,6 +667,9 @@ def snp_options_from_args(min_tcb=None, allowed_measurements=None):
 
 
 async def run(args) -> None:
+    allowlist_source = args.allowlist or os.environ.get("ALLOWLIST")
+    allowlist = golden.load(allowlist_source) if allowlist_source else None
+    failures = []
     snp_options = snp_options_from_args(args.snp_min_tcb, args.snp_allowed_measurement)
     request_nonce = secrets.token_hex(32)
     report = fetch_report(args.model, request_nonce, signing_algo="ecdsa", include_tls=args.verify_tls)
@@ -512,7 +679,7 @@ async def run(args) -> None:
     print("========================================")
     gateway_attestation = report.get("gateway_attestation")
     if gateway_attestation:
-        await verify_attestation(gateway_attestation, request_nonce, verify_model=False, snp_options=snp_options)
+        failures += await verify_attestation(gateway_attestation, request_nonce, verify_model=False, snp_options=snp_options, allowlist=allowlist)
 
     model_attestations = report.get("model_attestations", [])
     index = 0
@@ -521,10 +688,15 @@ async def run(args) -> None:
         print("\n\n\n========================================")
         print(f"🔐 Model attestations: (#{index})")
         print("========================================")
-        await verify_attestation(model_attestation, request_nonce, verify_model=True, snp_options=snp_options)
+        failures += await verify_attestation(model_attestation, request_nonce, verify_model=True, snp_options=snp_options, allowlist=allowlist)
 
     # Top-level compose-manager attestation (present on model proxy responses)
-    check_compose_manager_actions(report)
+    top_result = check_compose_manager_actions(report)
+    if allowlist is not None and report.get("compose_manager_attestation"):
+        failures += check_allowlist_actions_if_bound(allowlist, report["compose_manager_attestation"], top_result, required=False)
+
+    if failures:
+        raise golden.AllowlistError(f"{len(failures)} allowlist check(s) failed")
 
 
 async def main() -> None:
@@ -540,10 +712,14 @@ async def main() -> None:
         action="append",
         help="approved AMD SEV-SNP launch measurement (48-byte hex); repeatable (env SNP_ALLOWED_MEASUREMENTS, comma-separated)",
     )
+    parser.add_argument(
+        "--allowlist",
+        help="published allowlist file (v1): a local path or an https URL; also checks images and compose files against it (env ALLOWLIST)",
+    )
     args = parser.parse_args()
     try:
         await run(args)
-    except (SnpVerificationError, UnsupportedTeeError) as e:
+    except (SnpVerificationError, UnsupportedTeeError, golden.AllowlistError) as e:
         print(f"\nVERIFICATION FAILED: {e}")
         raise SystemExit(1)
 
