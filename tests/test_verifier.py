@@ -36,6 +36,9 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
         self.verify_gateway = self.enterContext(
             patch("verifier.collect.verify_gateway_attestation")
         )
+        self.verify_gateway.return_value = SimpleNamespace(
+            tls_binding=SimpleNamespace(kind="attested")
+        )
         self.verify_model = self.enterContext(
             patch("verifier.collect.verify_model_attestation")
         )
@@ -101,6 +104,14 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(fetch.await_count, 2)
         self.assertEqual(row["status"], "Pass")
+
+    async def test_gateway_requires_attested_tls_binding(self):
+        self.verify_gateway.return_value.tls_binding.kind = "none"
+
+        row = await check_target(self.client, GATEWAY)
+
+        self.assertEqual(row["status"], "Fail")
+        self.assertEqual(row["reports"], ["binding_mismatch"])
 
     async def test_fetch_rejects_wrong_nonce_without_retry(self):
         fetch = self.client.fetch_gateway_attestation

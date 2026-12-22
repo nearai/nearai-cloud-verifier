@@ -71,7 +71,10 @@ async def check_target(client, target):
             for report in reports:
                 try:
                     if target == GATEWAY:
-                        await verify_gateway_attestation(report, binding)
+                        verified = await verify_gateway_attestation(report, binding)
+                        if verified.tls_binding.kind != "attested":
+                            outcomes.append("binding_mismatch")
+                            continue
                     else:
                         await verify_model_attestation(
                             report, binding, policy=GPU_REQUIRED

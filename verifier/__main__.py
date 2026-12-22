@@ -7,7 +7,7 @@ from .collect import collect
 from .report import render
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser(description="Generate local verification reports")
     parser.add_argument("command", choices=["run"])
     parser.add_argument("--output", type=Path, default=Path("out"))
@@ -19,6 +19,8 @@ def main():
     for name, content in render(report).items():
         (args.output / name).write_text(content, encoding="utf-8")
 
+    return 0 if all(row["status"] == "Pass" for row in report["targets"]) else 1
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

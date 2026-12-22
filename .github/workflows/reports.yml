@@ -23,14 +23,16 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -r verifier/requirements.lock
+      - id: verify
+        run: python -m verifier run >/dev/null 2>&1
       - id: observe
+        if: ${{ !cancelled() && (steps.verify.outcome == 'success' || steps.verify.outcome == 'failure') }}
         run: |
-          python -m verifier run >/dev/null 2>&1
           python -c 'import json; print("report=" + json.dumps(json.load(open("out/report.json"))))' >> "$GITHUB_OUTPUT"
 
   publish:
     needs: collect
-    if: github.ref == 'refs/heads/main'
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.collect.outputs.report != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency: verification-report-writes

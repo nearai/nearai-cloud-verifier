@@ -50,6 +50,18 @@ class PublicationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             publish(self.data(2), "20-1", self.repo)
 
+    def test_latest_report_includes_unsuccessful_checks(self):
+        publish(self.data(1), "20-1", self.repo)
+        report = self.data(2)
+        report["targets"][0] = result(TARGETS[0], ["rejected"])
+        report["targets"][1] = result(TARGETS[1], [], "no_reports")
+
+        publish(report, "21-1", self.repo)
+
+        self.assertEqual(json.loads(self.read("latest.json")), report)
+        self.assertIn("| Fail |", self.read("latest.md"))
+        self.assertIn("| Inconclusive |", self.read("2026/01/02/21-1/report.md"))
+
     def test_wrong_revision_cannot_create_the_archive(self):
         report = self.data(1)
         report["revision"] = "0" * 40
