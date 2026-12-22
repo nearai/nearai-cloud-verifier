@@ -11,6 +11,32 @@ New to the topic? [What is verifiable AI?](https://near.ai/verifiable-ai) explai
 [![Node.js](https://img.shields.io/badge/Node.js-20+-green.svg)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8+-blue.svg)](https://www.typescriptlang.org/)
 
+## Scheduled verification reports
+
+[Latest report](https://github.com/nearai/nearai-cloud-verifier/blob/reports/latest.md) · [JSON](https://github.com/nearai/nearai-cloud-verifier/blob/reports/latest.json) · [History](https://github.com/nearai/nearai-cloud-verifier/tree/reports)
+
+The Python verifier samples the Gateway and selected models hourly. Each report
+shows when the checks started and when to consider the result stale. A gap
+means there is no new observation. Reports cover only the evidence returned
+during that run. They cannot verify an individual response.
+
+- **Pass** requires every returned report to pass, including GPU evidence for models.
+- **Fail** means at least one required check rejected the evidence.
+- **Inconclusive** means the verifier lacked evidence or could not finish a check
+  and saw no rejection.
+
+Golden Measurements are not checked.
+
+To generate `out/report.md` and `out/report.json` locally, run the following from
+the repository root with Python 3.12. This command needs no API key and does
+not publish anything.
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r verifier/requirements.lock
+.venv/bin/python -m verifier run
+```
+
 ## 🌟 Features
 
 - 🔐 **TEE Attestation Verification** - Cryptographic proof of genuine hardware
