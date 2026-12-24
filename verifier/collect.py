@@ -16,6 +16,7 @@ from nearai_inference_sdk import (
     verify_model_attestation,
 )
 
+from .diagnostics import TargetDiagnostics
 from .report import GATEWAY, SDK_VERSION, observation, result, valid_model_id
 
 TARGET_TIMEOUT = 120
@@ -89,8 +90,9 @@ def failure_code(error):
     return "rejected"
 
 
-async def fetch(client, target):
+async def fetch(client, target, diagnostics):
     for attempt in range(2):
+        diagnostics.begin("fetch", attempt + 1)
         try:
             if target == GATEWAY:
                 fetched = await client.fetch_gateway_attestation(
@@ -102,12 +104,16 @@ async def fetch(client, target):
         except (ApiError, TimeoutError) as error:
             if attempt or (isinstance(error, ApiError) and not error.retryable):
                 raise
+            diagnostics.record(failure_code(error), retry=True)
             await asyncio.sleep(1)
 
 
-async def verify_report(target, report, binding) -> tuple[str, str | None]:
+async def verify_report(
+    target, report, binding, diagnostics, number
+) -> tuple[str, str | None]:
     """Return a public outcome and the CPU TEE only for verified reports."""
     for attempt in range(2):
+        diagnostics.begin("verify", attempt + 1, number)
         try:
             if target == GATEWAY:
                 verified = await verify_gateway_attestation(report, binding)
@@ -131,35 +137,44 @@ async def verify_report(target, report, binding) -> tuple[str, str | None]:
             if attempt or not error.retryable or code != "unavailable":
                 return code, None
             # Retry the same evidence without fetching a replacement report.
+            diagnostics.record(code, retry=True)
             await asyncio.sleep(1)
         except Exception as error:  # noqa: BLE001 - isolate each report
             return failure_code(error), None
 
 
-async def check_target(client, target):
+async def check_target(client, target, stream=None):
     reports = []
     outcomes = []
+    diagnostics = TargetDiagnostics(stream, target, TARGET_TIMEOUT)
+    deadline = asyncio.timeout(TARGET_TIMEOUT)
     try:
-        async with asyncio.timeout(TARGET_TIMEOUT):
-            reports, binding = await fetch(client, target)
+        async with deadline:
+            reports, binding = await fetch(client, target, diagnostics)
             if not reports:
+                diagnostics.record("no_reports")
                 return result(target, [], "no_reports")
+            diagnostics.record("fetched", report_count=len(reports))
 
             # Check the entire batch before a slow verification can time out.
             outcomes = [None] * len(reports)
             cpu_tees = [None] * len(reports)
             if target != GATEWAY:
                 for index, report in enumerate(reports):
+                    diagnostics.begin("model_check", 1, index + 1)
                     if report.reported_model_name not in (None, target):
                         outcomes[index] = "model_mismatch"
+                        diagnostics.record("model_mismatch")
 
             for index, report in enumerate(reports):
                 if outcomes[index] is None:
                     outcomes[index], cpu_tees[index] = await verify_report(
-                        target, report, binding
+                        target, report, binding, diagnostics, index + 1
                     )
+                    diagnostics.record(outcomes[index])
     except Exception as error:  # noqa: BLE001 - continue with other targets
         code = failure_code(error)
+        diagnostics.record(code, deadline=deadline.expired())
         if not reports:
             return result(target, [], code)
         # A deadline must not erase completed checks or reduce the denominator.
@@ -167,7 +182,7 @@ async def check_target(client, target):
     return result(target, outcomes, cpu_tees=cpu_tees)
 
 
-async def collect(revision):
+async def collect(revision, diagnostics=None):
     if version("nearai-inference-sdk") != SDK_VERSION:
         raise RuntimeError("Install the locked verifier dependencies")
     started = datetime.now(UTC)
@@ -185,7 +200,7 @@ async def collect(revision):
 
     async def check(target):
         async with limit:
-            return await check_target(client, target)
+            return await check_target(client, target, diagnostics)
 
     targets = await asyncio.gather(*(check(target) for target in [GATEWAY, *models]))
     return observation(started, revision, models, targets, catalog_error)

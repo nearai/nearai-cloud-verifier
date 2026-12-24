@@ -77,6 +77,12 @@ without publishing them. Use `--output` to choose another directory. The
 command exits with code 0 only when discovery succeeds and every target
 passes. Failed and inconclusive checks still produce both reports.
 
+Add `--diagnostics` to write `diagnostics.log` in the output directory.
+It records fetch and verification attempts, elapsed times, retries, and
+outcomes for each target. Timeouts indicate whether the SDK reported a
+timeout or the target reached its shared 120-second deadline. The workflow
+shows these diagnostics in the job log and keeps them out of the report archive.
+
 This command replaces the standalone Python and TypeScript tools.
 
 ## Run tests
