@@ -1,75 +1,103 @@
-"""Build a validated archive commit using only Git and Python."""
+"""Prepare validated reports and publish GitHub-signed archive commits."""
 
+import argparse
 import json
 import os
 import re
-import tempfile
+import sys
 from functools import partial
 from pathlib import Path
 
-from .git import git_output
+from .git import git_api, git_output
 from .report import render, validate
 
 BRANCH = "refs/heads/reports"
 
 
-def prepare_report(data, run, repo=Path(".")) -> str | None:
+def prepare_report(data, run, repo=Path(".")) -> dict | None:
     if not re.fullmatch(r"[0-9]+-[0-9]+", run):
         raise ValueError("Invalid run ID")
 
-    # An isolated index lets us append to the archive without checking out its files.
-    with tempfile.TemporaryDirectory() as directory:
-        env = dict(os.environ, GIT_INDEX_FILE=str(Path(directory) / "index"))
+    git = partial(git_output, cwd=repo)
+    report = validate(data, git("rev-parse", "HEAD"))
+    files = render(report)
+    date = report["observed_at"][:10].replace("-", "/")
+    path = f"{date}/{run}"
 
-        git = partial(git_output, cwd=repo, env=env)
+    parent = None
+    base_tree = None
+    latest = None
+    if git("ls-remote", "origin", BRANCH):
+        git("fetch", "--quiet", "--depth=1", "origin", BRANCH)
+        parent = git("rev-parse", "FETCH_HEAD")
+        base_tree = git("rev-parse", "FETCH_HEAD^{tree}")
+        paths = git("ls-tree", "-r", "--name-only", parent)
+        for previous in paths.splitlines():
+            if not previous.endswith(f"/{run}/report.json"):
+                continue
+            if git("show", f"{parent}:{previous}") != files["report.json"].strip():
+                raise ValueError("Run already has a different report")
+            return None
 
-        def add(path, content):
-            blob = git("hash-object", "-w", "--stdin", content=content)
-            git("update-index", "--add", "--cacheinfo", "100644", blob, path)
+        latest = json.loads(git("show", f"{parent}:latest.json"))
 
-        report = validate(data, git("rev-parse", "HEAD"))
-        files = render(report)
-        date = report["observed_at"][:10].replace("-", "/")
-        path = f"{date}/{run}"
-
-        parents = []
-        if git("ls-remote", "origin", BRANCH):
-            git("fetch", "--quiet", "--depth=1", "origin", BRANCH)
-            tip = git("rev-parse", "FETCH_HEAD")
-            parents = ["-p", tip]
-            git("read-tree", tip)
-
-            previous = git("ls-files", "--", f"*/{run}/report.json")
-            if previous:
-                if git("show", f"{tip}:{previous}") != files["report.json"].strip():
-                    raise ValueError("Run already has a different report")
-                return None
-
-            latest = json.loads(git("show", f"{tip}:latest.json"))
-        else:
-            latest = None
-
-        for name, content in files.items():
-            add(f"{path}/{name}", content)
-        if latest is None or report["observed_at"] > latest["observed_at"]:
-            add("latest.json", files["report.json"])
-            add(
-                "latest.md",
-                files["report.md"] + f"\n[Archived JSON]({path}/report.json)\n",
-            )
-
-        tree = git("write-tree")
-        return git(
-            "commit-tree", tree, *parents, "-m", f"Add verification report {run}"
+    updates = {f"{path}/{name}": content for name, content in files.items()}
+    if latest is None or report["observed_at"] > latest["observed_at"]:
+        updates["latest.json"] = files["report.json"]
+        updates["latest.md"] = (
+            files["report.md"] + f"\n[Archived JSON]({path}/report.json)\n"
         )
+
+    return {
+        "message": f"Add verification report {run}",
+        "parent": parent,
+        "base_tree": base_tree,
+        "files": updates,
+    }
+
+
+def publish_report(publication):
+    if publication is None:
+        return
+
+    parent = publication["parent"]
+    entries = [
+        {"path": path, "mode": "100644", "type": "blob", "content": content}
+        for path, content in publication["files"].items()
+    ]
+    tree_request = {"tree": entries}
+    if parent:
+        tree_request["base_tree"] = publication["base_tree"]
+    tree = git_api("POST", "trees", tree_request)
+
+    # Let GitHub supply the bot identity and sign the commit.
+    commit = git_api(
+        "POST",
+        "commits",
+        {
+            "message": publication["message"],
+            "tree": tree["sha"],
+            "parents": [parent] if parent else [],
+        },
+    )
+    verification = commit.get("verification") or {}
+    if verification.get("verified") is not True:
+        raise RuntimeError("GitHub did not verify the report commit signature")
+
+    if parent:
+        git_api("PATCH", BRANCH, {"sha": commit["sha"], "force": False})
+    else:
+        git_api("POST", "refs", {"ref": BRANCH, "sha": commit["sha"]})
 
 
 if __name__ == "__main__":
-    commit = prepare_report(
-        json.loads(os.environ["OBSERVATION"]),
-        f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}",
-    )
-    if commit:
-        if not re.fullmatch(r"[0-9a-f]{40}", commit):
-            raise ValueError("Invalid report commit")
-        print(f"commit={commit}")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["prepare", "publish"])
+    if parser.parse_args().command == "prepare":
+        publication = prepare_report(
+            json.loads(os.environ["OBSERVATION"]),
+            f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}",
+        )
+        json.dump(publication, sys.stdout)
+    else:
+        publish_report(json.load(sys.stdin))

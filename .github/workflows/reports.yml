@@ -44,7 +44,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: write # Push the validated report to the reports branch.
+      contents: write # Publish the validated report to the reports branch.
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -53,17 +53,10 @@ jobs:
         with:
           python-version: '3.12'
       - name: Prepare validated report
-        id: prepare
         env:
           OBSERVATION: ${{ needs.collect.outputs.report }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          python -m verifier.publish >> "$GITHUB_OUTPUT"
-      - name: Push report
-        if: steps.prepare.outputs.commit != ''
+        run: python -m verifier.publish prepare > "$RUNNER_TEMP/publication.json"
+      - name: Publish signed report
         env:
           GH_TOKEN: ${{ github.token }}
-          REPORT_COMMIT: ${{ steps.prepare.outputs.commit }}
-        run: |
-          git -c credential.helper='!gh auth git-credential' push origin "$REPORT_COMMIT:refs/heads/reports"
+        run: python -m verifier.publish publish < "$RUNNER_TEMP/publication.json"
