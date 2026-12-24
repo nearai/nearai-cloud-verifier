@@ -4,7 +4,10 @@ import asyncio
 from datetime import UTC, datetime
 from importlib.metadata import version
 
+import httpx
 from nearai_inference_sdk import (
+    DEFAULT_NEAR_AI_CLOUD_BASE_URL,
+    NO_ALIASING_HEADER,
     ApiError,
     AttestationClient,
     ModelAttestationPolicy,
@@ -13,10 +16,45 @@ from nearai_inference_sdk import (
     verify_model_attestation,
 )
 
-from .report import GATEWAY, SDK_VERSION, TARGETS, observation, result
+from .report import GATEWAY, SDK_VERSION, observation, result, valid_model_id
 
 TARGET_TIMEOUT = 120
+MAX_CONCURRENT_TARGETS = 4
 GPU_REQUIRED = ModelAttestationPolicy(gpu_evidence="required")
+
+
+def select_models(catalog):
+    if not isinstance(catalog, dict) or not isinstance(catalog.get("data"), list):
+        raise TypeError("Invalid model list")
+    if catalog.get("has_more") or catalog.get("next"):
+        raise ValueError("Incomplete model list")
+
+    models = set()
+    for entry in catalog["data"]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("owned_by"), str):
+            raise TypeError("Missing model owner")
+        if not entry["owned_by"].strip():
+            raise ValueError("Empty model owner")
+        if entry["owned_by"] == "nearai":
+            if not valid_model_id(entry.get("id")):
+                raise ValueError("Invalid model ID")
+            models.add(entry["id"])
+    return sorted(models)
+
+
+async def discover_models():
+    url = f"{DEFAULT_NEAR_AI_CLOUD_BASE_URL}/models"
+    async with httpx.AsyncClient(timeout=20) as http:
+        for attempt in range(2):
+            try:
+                async with asyncio.timeout(30):
+                    response = await http.get(url, headers={NO_ALIASING_HEADER: "true"})
+                    response.raise_for_status()
+                    return select_models(response.json())
+            except (httpx.HTTPError, TimeoutError):
+                if attempt:
+                    raise
+                await asyncio.sleep(1)
 
 
 def failure_code(error):
@@ -59,6 +97,27 @@ async def fetch(client, target):
             await asyncio.sleep(1)
 
 
+async def verify_report(target, report, binding):
+    for attempt in range(2):
+        try:
+            if target == GATEWAY:
+                verified = await verify_gateway_attestation(report, binding)
+                if verified.tls_binding.kind != "attested":
+                    return "binding_mismatch"
+            else:
+                await verify_model_attestation(report, binding, policy=GPU_REQUIRED)
+        except VerificationError as error:
+            code = failure_code(error)
+            if attempt or not error.retryable or code != "unavailable":
+                return code
+            # Retry the same evidence without fetching a replacement report.
+            await asyncio.sleep(1)
+        except Exception as error:  # noqa: BLE001 - isolate each report
+            return failure_code(error)
+        else:
+            return "verified"
+
+
 async def check_target(client, target):
     reports = []
     outcomes = []
@@ -69,20 +128,7 @@ async def check_target(client, target):
                 return result(target, [], "no_reports")
 
             for report in reports:
-                try:
-                    if target == GATEWAY:
-                        verified = await verify_gateway_attestation(report, binding)
-                        if verified.tls_binding.kind != "attested":
-                            outcomes.append("binding_mismatch")
-                            continue
-                    else:
-                        await verify_model_attestation(
-                            report, binding, policy=GPU_REQUIRED
-                        )
-                except Exception as error:  # noqa: BLE001 - isolate each report
-                    outcomes.append(failure_code(error))
-                else:
-                    outcomes.append("verified")
+                outcomes.append(await verify_report(target, report, binding))
     except Exception as error:  # noqa: BLE001 - continue with other targets
         code = failure_code(error)
         if not reports:
@@ -96,6 +142,21 @@ async def collect(revision):
     if version("nearai-inference-sdk") != SDK_VERSION:
         raise RuntimeError("Install the locked verifier dependencies")
     started = datetime.now(UTC)
+    models = []
+    try:
+        models = await discover_models()
+        catalog_error = None if models else "no_models"
+    except (httpx.HTTPError, TimeoutError):
+        catalog_error = "unavailable"
+    except (TypeError, ValueError):
+        catalog_error = "invalid_catalog"
+
     client = AttestationClient()
-    targets = [await check_target(client, target) for target in TARGETS]
-    return observation(started, revision, targets)
+    limit = asyncio.Semaphore(MAX_CONCURRENT_TARGETS)
+
+    async def check(target):
+        async with limit:
+            return await check_target(client, target)
+
+    targets = await asyncio.gather(*(check(target) for target in [GATEWAY, *models]))
+    return observation(started, revision, models, targets, catalog_error)

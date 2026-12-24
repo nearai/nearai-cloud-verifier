@@ -7,17 +7,30 @@ from datetime import UTC, datetime, timedelta
 SDK_VERSION = "0.5.0"
 POLICY_VERSION = 1
 GATEWAY = "Gateway"
-TARGETS = (GATEWAY, "deepseek-ai/DeepSeek-V4.1-Flash-1017", "z-ai/glm-5.3-flash")
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 # Only these outcomes may cross the publication boundary.
 FAILURES = {"rejected", "missing_gpu", "binding_mismatch"}
 INCOMPLETE = {"timeout", "unavailable", "no_reports", "check_error"}
+CATALOG_ERRORS = {"unavailable", "invalid_catalog", "no_models"}
+
+
+def valid_model_id(value):
+    """Model IDs appear in public Markdown and must fit on one line."""
+    return (
+        isinstance(value, str)
+        and value != GATEWAY
+        and len(value) <= 256
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", value) is not None
+        and "//" not in value
+    )
 
 
 def result(target, reports, error=None):
-    if target not in TARGETS or not isinstance(reports, list):
+    if target != GATEWAY and not valid_model_id(target):
         raise ValueError("Invalid target")
+    if not isinstance(reports, list):
+        raise TypeError("Invalid report list")
     if reports:
         if error is not None or set(reports) - ({"verified"} | FAILURES | INCOMPLETE):
             raise ValueError("Invalid report outcomes")
@@ -42,10 +55,17 @@ def result(target, reports, error=None):
     }
 
 
-def observation(started, revision, targets):
+def observation(started, revision, models, targets, catalog_error=None):
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("Invalid verifier revision")
-    if [row["target"] for row in targets] != list(TARGETS):
+    if not isinstance(models, list) or not all(map(valid_model_id, models)):
+        raise ValueError("Invalid model list")
+    if models:
+        if models != sorted(set(models)) or catalog_error is not None:
+            raise ValueError("Invalid model catalog")
+    elif catalog_error not in CATALOG_ERRORS:
+        raise ValueError("Missing model catalog outcome")
+    if [row["target"] for row in targets] != [GATEWAY, *models]:
         raise ValueError("Unexpected target list")
     return {
         "schema": 1,
@@ -55,6 +75,7 @@ def observation(started, revision, targets):
         "revision": revision,
         "sdk": SDK_VERSION,
         "golden_measurements": "Not checked",
+        "catalog": {"models": models, "error": catalog_error},
         "targets": targets,
     }
 
@@ -63,17 +84,25 @@ def validate(data, revision):
     """Recompute all derived fields before accepting data from the read-only job."""
     started = datetime.strptime(data["observed_at"], TIME_FORMAT).replace(tzinfo=UTC)
     rows = [result(r["target"], r["reports"], r["error"]) for r in data["targets"]]
-    expected = observation(started, revision, rows)
+    catalog = data["catalog"]
+    expected = observation(started, revision, catalog["models"], rows, catalog["error"])
     if json.dumps(data, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise ValueError("Unexpected report fields or values")
     return expected
 
 
 def markdown(data):
+    catalog = data["catalog"]
+    coverage = f"NEAR AI TEE models checked · {len(catalog['models'])}"
+    if catalog["error"]:
+        coverage = f"Model discovery · Inconclusive ({catalog['error']})"
+
     lines = [
         "# NEAR AI Cloud verification",
         "",
         f"Observed at {data['observed_at']} · Stale after {data['stale_after']}",
+        "",
+        coverage,
         "",
         "| Target | Hardware | Passed / returned | Report outcomes |",
         "| --- | --- | --- | --- |",

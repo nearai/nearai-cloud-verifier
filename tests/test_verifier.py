@@ -2,7 +2,7 @@ import asyncio
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 from nearai_inference_sdk import (
     ApiError,
@@ -12,9 +12,10 @@ from nearai_inference_sdk import (
 )
 
 from verifier.collect import check_target, collect
-from verifier.report import GATEWAY, TARGETS, render, validate
+from verifier.report import GATEWAY, render, validate
 
 REVISION = "a" * 40
+MODELS = ["test/alpha", "test/beta"]
 
 
 def rejected(code):
@@ -23,6 +24,9 @@ def rejected(code):
 
 class VerificationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.discover = self.enterContext(
+            patch("verifier.collect.discover_models", return_value=MODELS)
+        )
         self.binding = object()
         self.gateway = SimpleNamespace(
             attestation=object(), client_binding=self.binding
@@ -53,6 +57,12 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
         with patch("verifier.collect.AttestationClient", return_value=self.client):
             data = await collect(REVISION)
 
+        self.discover.assert_awaited_once_with()
+        self.assertEqual(data["catalog"]["models"], MODELS)
+        self.assertEqual(
+            self.client.fetch_model_attestations.await_args_list,
+            [call(model) for model in MODELS],
+        )
         self.client.fetch_gateway_attestation.assert_awaited_once_with(
             include_spki_fingerprint=True
         )
@@ -60,9 +70,9 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
             self.gateway.attestation, self.binding
         )
         self.assertEqual(self.verify_model.await_count, 4)
-        for call in self.verify_model.await_args_list:
-            self.assertIs(call.args[1], self.binding)
-            self.assertEqual(call.kwargs["policy"].gpu_evidence, "required")
+        for verification in self.verify_model.await_args_list:
+            self.assertIs(verification.args[1], self.binding)
+            self.assertEqual(verification.kwargs["policy"].gpu_evidence, "required")
 
         self.assertEqual(
             [row["status"] for row in data["targets"]], ["Pass", "Fail", "Pass"]
@@ -75,7 +85,13 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
     async def test_retry_limit_preserves_other_observations(self):
         fetch = self.client.fetch_model_attestations
         error = ApiError(ApiFailure(code="api.http_status", retryable=True))
-        fetch.side_effect = [error, error, self.models]
+
+        async def fetch_model(model):
+            if model == MODELS[0]:
+                raise error
+            return self.models
+
+        fetch.side_effect = fetch_model
 
         with (
             patch("verifier.collect.asyncio.sleep", new_callable=AsyncMock),
@@ -89,7 +105,7 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_empty_response_is_inconclusive(self):
         self.models.attestations = []
-        row = await check_target(self.client, TARGETS[1])
+        row = await check_target(self.client, MODELS[0])
 
         self.assertEqual(row["status"], "Inconclusive")
         self.assertEqual(row["error"], "no_reports")
@@ -122,9 +138,39 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["status"], "Fail")
         self.assertEqual(row["error"], "binding_mismatch")
 
+    async def test_transient_verification_reuses_the_same_report_once(self):
+        error = VerificationError(
+            VerificationFailure(code="quote.collateral_unavailable", retryable=True)
+        )
+        self.verify_model.side_effect = [error, None, error, error]
+
+        with patch("verifier.collect.asyncio.sleep", new_callable=AsyncMock):
+            row = await check_target(self.client, MODELS[0])
+
+        self.client.fetch_model_attestations.assert_awaited_once_with(MODELS[0])
+        first, second = self.models.attestations
+        self.assertEqual(
+            [check.args[0] for check in self.verify_model.await_args_list],
+            [first, first, second, second],
+        )
+        self.assertEqual(row["reports"], ["verified", "unavailable"])
+        self.assertEqual(row["status"], "Inconclusive")
+
+    async def test_rejection_is_never_retried(self):
+        error = VerificationError(
+            VerificationFailure(code="gpu.attestation_rejected", retryable=True)
+        )
+        self.verify_model.side_effect = [error, None]
+
+        row = await check_target(self.client, MODELS[0])
+
+        self.assertEqual(self.verify_model.await_count, 2)
+        self.assertEqual(row["reports"], ["rejected", "verified"])
+        self.assertEqual(row["status"], "Fail")
+
     async def test_unavailable_evidence_is_not_a_rejection(self):
         self.verify_model.side_effect = [None, rejected("quote.collateral_unavailable")]
-        row = await check_target(self.client, TARGETS[1])
+        row = await check_target(self.client, MODELS[0])
 
         self.assertEqual(row["status"], "Inconclusive")
         self.assertEqual(row["reports"], ["verified", "unavailable"])
@@ -137,7 +183,7 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
 
         self.verify_model.side_effect = check
         with patch("verifier.collect.TARGET_TIMEOUT", 0.05):
-            row = await check_target(self.client, TARGETS[1])
+            row = await check_target(self.client, MODELS[0])
 
         self.assertEqual(row["status"], "Fail")
         self.assertEqual(row["reports"], ["rejected", "timeout"])

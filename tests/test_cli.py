@@ -24,11 +24,16 @@ def run_with_mock_sdk():
 
     with (
         patch("verifier.collect.AttestationClient", return_value=client),
+        patch(
+            "verifier.collect.discover_models", return_value=["test/model"]
+        ) as models,
         patch("verifier.collect.verify_gateway_attestation") as gateway,
         patch("verifier.collect.verify_model_attestation") as model,
     ):
         gateway.return_value.tls_binding.kind = "attested"
-        if code == "no_reports":
+        if code == "no_models":
+            models.return_value = []
+        elif code == "no_reports":
             client.fetch_model_attestations.return_value.attestations = []
         elif code == "timeout":
             model.side_effect = TimeoutError()
@@ -52,6 +57,7 @@ class VerifierCliTests(unittest.TestCase):
             ("policy.debug_enabled", "Fail", 1),
             ("binding.spki_fingerprint_mismatch", "Fail", 1),
             ("no_reports", "Inconclusive", 1),
+            ("no_models", "Inconclusive", 1),
             ("timeout", "Inconclusive", 1),
         ]:
             with self.subTest(code=code), tempfile.TemporaryDirectory() as directory:
@@ -65,5 +71,9 @@ class VerifierCliTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, expected, proc.stderr)
                 output = Path(directory)
                 report = json.loads((output / "report.json").read_text())
+                if code == "no_models":
+                    self.assertEqual(report["catalog"]["error"], code)
+                    self.assertIn("Inconclusive", (output / "report.md").read_text())
+                    continue
                 self.assertIn(status, [row["status"] for row in report["targets"]])
                 self.assertIn(f"| {status} |", (output / "report.md").read_text())

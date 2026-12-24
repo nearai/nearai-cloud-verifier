@@ -19,6 +19,8 @@ def main() -> int:
     for name, content in render(report).items():
         (args.output / name).write_text(content, encoding="utf-8")
 
+    if report["catalog"]["error"]:
+        return 1
     return 0 if all(row["status"] == "Pass" for row in report["targets"]) else 1
 
 

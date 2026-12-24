@@ -6,7 +6,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from verifier.publish import publish
-from verifier.report import TARGETS, observation, result
+from verifier.report import GATEWAY, observation, result
+
+MODELS = ["test/alpha", "test/beta"]
 
 
 class PublicationTests(unittest.TestCase):
@@ -32,9 +34,8 @@ class PublicationTests(unittest.TestCase):
 
     def data(self, day):
         start = datetime(2026, 1, day, 23, tzinfo=UTC)
-        return observation(
-            start, self.revision, [result(t, ["verified"]) for t in TARGETS]
-        )
+        rows = [result(t, ["verified"]) for t in [GATEWAY, *MODELS]]
+        return observation(start, self.revision, MODELS.copy(), rows)
 
     def test_first_run_and_retry(self):
         report = self.data(1)
@@ -53,14 +54,41 @@ class PublicationTests(unittest.TestCase):
     def test_latest_report_includes_unsuccessful_checks(self):
         publish(self.data(1), "20-1", self.repo)
         report = self.data(2)
-        report["targets"][0] = result(TARGETS[0], ["rejected"])
-        report["targets"][1] = result(TARGETS[1], [], "no_reports")
+        report["targets"][0] = result(GATEWAY, ["rejected"])
+        report["targets"][1] = result(MODELS[0], [], "no_reports")
 
         publish(report, "21-1", self.repo)
 
         self.assertEqual(json.loads(self.read("latest.json")), report)
         self.assertIn("| Fail |", self.read("latest.md"))
         self.assertIn("| Inconclusive |", self.read("2026/01/02/21-1/report.md"))
+
+    def test_catalog_must_match_the_complete_target_list(self):
+        for models in [[], MODELS[:1], MODELS[::-1], [MODELS[0]] * 2, [GATEWAY]]:
+            report = self.data(1)
+            report["catalog"]["models"] = models
+
+            with self.subTest(models=models), self.assertRaises(ValueError):
+                publish(report, "20-1", self.repo)
+
+        report = self.data(1)
+        report["targets"].pop()
+        with self.assertRaises(ValueError):
+            publish(report, "20-1", self.repo)
+
+        self.assertEqual(self.git("ls-remote", "origin"), "")
+
+    def test_new_catalog_can_replace_previous_models(self):
+        publish(self.data(1), "20-1", self.repo)
+        report = self.data(2)
+        report["catalog"]["models"] = ["test/new"]
+        report["targets"] = [report["targets"][0], result("test/new", ["verified"])]
+
+        publish(report, "21-1", self.repo)
+
+        self.assertEqual(json.loads(self.read("latest.json")), report)
+        self.assertIn("test/new", self.read("latest.md"))
+        self.assertNotIn(MODELS[0], self.read("latest.md"))
 
     def test_wrong_revision_cannot_create_the_archive(self):
         report = self.data(1)
