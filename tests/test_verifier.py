@@ -4,12 +4,16 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call, patch
 
+import httpx
 from nearai_inference_sdk import (
     ApiError,
     ApiFailure,
+    AttestationClient,
     VerificationError,
     VerificationFailure,
+    schemas,
 )
+from nearai_inference_sdk.utils.fetch import FetchResponse
 
 from verifier.collect import check_target, collect
 from verifier.report import GATEWAY, render, validate
@@ -22,6 +26,41 @@ def rejected(code):
     return VerificationError(VerificationFailure(code=code))
 
 
+def sdk_response(url, **_):
+    """Build synthetic responses and let the SDK decode them as usual."""
+    params = httpx.URL(url).params
+    base = schemas.CloudAttestationSchema(
+        request_nonce=params["nonce"],
+        signing_algo="ecdsa",
+        signing_address=bytes(20).hex(),
+        intel_quote="test",
+        event_log=[],
+    )
+    fields = base.model_dump(exclude_none=True)
+    fields["info"] = schemas.CloudInfoSchema(
+        tcb_info=schemas.CloudTcbInfoSchema(app_compose="")
+    )
+
+    if "model" not in params:
+        response = schemas.CloudGatewayAttestationResponseSchema(
+            gateway_attestation=schemas.CloudGatewayAttestationSchema(
+                **fields, report_data=""
+            )
+        )
+    else:
+        names = MODELS if params["model"] == MODELS[0] else [None]
+        response = schemas.CloudModelAttestationResponseSchema(
+            model_attestations=[
+                schemas.CloudModelAttestationSchema(**fields, model_name=name)
+                for name in names
+            ]
+        )
+
+    return FetchResponse(
+        status=200, body=response.model_dump_json(exclude_none=True).encode()
+    )
+
+
 class VerificationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.discover = self.enterContext(
@@ -32,7 +71,8 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
             attestation=object(), client_binding=self.binding
         )
         self.models = SimpleNamespace(
-            attestations=[object(), object()], client_binding=self.binding
+            attestations=[SimpleNamespace(reported_model_name=None) for _ in range(2)],
+            client_binding=self.binding,
         )
         self.client = AsyncMock()
         self.client.fetch_gateway_attestation.return_value = self.gateway
@@ -120,6 +160,67 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(fetch.await_count, 2)
         self.assertEqual(row["status"], "Pass")
+
+    async def test_missing_gateway_fingerprint_fails_in_published_report(self):
+        with patch(
+            "nearai_inference_sdk.core.cloud_api.default_fetch",
+            side_effect=sdk_response,
+        ):
+            data = await collect(REVISION)
+
+        self.verify_gateway.assert_not_awaited()
+        files = render(data)
+        published = validate(json.loads(files["report.json"]), REVISION)
+        gateway = published["targets"][0]
+        self.assertEqual(gateway["status"], "Fail")
+        self.assertEqual(gateway["error"], "binding_mismatch")
+        self.assertIn("Gateway | Fail | 0/0 | binding_mismatch", files["report.md"])
+
+    async def test_gateway_transport_and_other_decoder_errors_are_inconclusive(self):
+        for error in [OSError(), FetchResponse(status=200, body=b"{}")]:
+            with (
+                self.subTest(error=error),
+                patch(
+                    "nearai_inference_sdk.core.cloud_api.default_fetch",
+                    side_effect=[error, error],
+                ),
+                patch("verifier.collect.asyncio.sleep", new_callable=AsyncMock),
+            ):
+                row = await check_target(AttestationClient(), GATEWAY)
+
+                self.assertEqual(row["status"], "Inconclusive")
+                self.assertEqual(row["error"], "unavailable")
+
+    async def test_reported_model_name_must_match_when_present(self):
+        with patch(
+            "nearai_inference_sdk.core.cloud_api.default_fetch",
+            side_effect=sdk_response,
+        ):
+            data = await collect(REVISION)
+
+        files = render(data)
+        published = validate(json.loads(files["report.json"]), REVISION)
+        mixed, unnamed = published["targets"][1:]
+        self.assertEqual(mixed["target"], MODELS[0])
+        self.assertEqual(mixed["status"], "Fail")
+        self.assertEqual(mixed["reports"], ["verified", "model_mismatch"])
+        self.assertIn("Fail | 1/2 | verified, model_mismatch", files["report.md"])
+        self.assertEqual(unnamed["status"], "Pass")
+        self.assertEqual(unnamed["reports"], ["verified"])
+        self.assertEqual(self.verify_model.await_count, 2)
+
+    async def test_model_mismatch_is_preserved_when_another_report_times_out(self):
+        self.models.attestations[1].reported_model_name = MODELS[1]
+
+        async def slow_check(*args, **kwargs):
+            await asyncio.sleep(60)
+
+        self.verify_model.side_effect = slow_check
+        with patch("verifier.collect.TARGET_TIMEOUT", 0.05):
+            row = await check_target(self.client, MODELS[0])
+
+        self.assertEqual(row["reports"], ["timeout", "model_mismatch"])
+        self.assertEqual(row["status"], "Fail")
 
     async def test_gateway_requires_attested_tls_binding(self):
         self.verify_gateway.return_value.tls_binding.kind = "none"

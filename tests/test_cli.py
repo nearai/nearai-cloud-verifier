@@ -19,7 +19,8 @@ def run_with_mock_sdk():
         attestation=object(), client_binding=object()
     )
     client.fetch_model_attestations.return_value = SimpleNamespace(
-        attestations=[object()], client_binding=object()
+        attestations=[SimpleNamespace(reported_model_name=None)],
+        client_binding=object(),
     )
 
     with (

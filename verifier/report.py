@@ -10,7 +10,7 @@ GATEWAY = "Gateway"
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 # Only these outcomes may cross the publication boundary.
-FAILURES = {"rejected", "missing_gpu", "binding_mismatch"}
+FAILURES = {"rejected", "missing_gpu", "binding_mismatch", "model_mismatch"}
 INCOMPLETE = {"timeout", "unavailable", "no_reports", "check_error"}
 CATALOG_ERRORS = {"unavailable", "invalid_catalog", "no_models"}
 
@@ -104,7 +104,7 @@ def markdown(data):
         "",
         coverage,
         "",
-        "| Target | Hardware | Passed / returned | Report outcomes |",
+        "| Target | Result | Passed / returned | Report outcomes |",
         "| --- | --- | --- | --- |",
     ]
     for row in data["targets"]:
@@ -117,6 +117,7 @@ def markdown(data):
         [
             "",
             "Gateway checks include TLS key binding. Model checks require GPU evidence.",
+            "Reported model names, when present, must match the requested model ID.",
             f"Golden Measurements · {data['golden_measurements']}",
             "",
             "Each result covers only the reports returned during this observation.",

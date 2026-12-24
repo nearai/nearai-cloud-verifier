@@ -69,6 +69,14 @@ def failure_code(error):
         return "missing_gpu"
     if code == "api.nonce_mismatch" or code.startswith("binding."):
         return "binding_mismatch"
+    if isinstance(error, ApiError) and code == "api.invalid_response":
+        details = error.failure.details or {}
+        if (
+            details.get("path") == "gateway_attestation.tls_cert_fingerprint"
+            and details.get("expected") == "present"
+            and details.get("actual") == "missing"
+        ):
+            return "binding_mismatch"
     if isinstance(error, ApiError) or code in {
         "quote.collateral_unavailable",
         "gpu.nras_request_failed",
@@ -127,14 +135,22 @@ async def check_target(client, target):
             if not reports:
                 return result(target, [], "no_reports")
 
-            for report in reports:
-                outcomes.append(await verify_report(target, report, binding))
+            # Check the entire batch before a slow verification can time out.
+            outcomes = [None] * len(reports)
+            if target != GATEWAY:
+                for index, report in enumerate(reports):
+                    if report.reported_model_name not in (None, target):
+                        outcomes[index] = "model_mismatch"
+
+            for index, report in enumerate(reports):
+                if outcomes[index] is None:
+                    outcomes[index] = await verify_report(target, report, binding)
     except Exception as error:  # noqa: BLE001 - continue with other targets
         code = failure_code(error)
         if not reports:
             return result(target, [], code)
         # A deadline must not erase completed checks or reduce the denominator.
-        outcomes.extend([code] * (len(reports) - len(outcomes)))
+        outcomes = [outcome or code for outcome in outcomes]
     return result(target, outcomes)
 
 

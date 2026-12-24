@@ -6,8 +6,10 @@ Every hour the Python verifier reads `/v1/models` and checks the Gateway
 and every distinct model listed with `owned_by` set to `nearai`. This covers
 NEAR AI's own TEE models and excludes third-party TEE and Incognito models.
 The verifier uses the NEAR AI Inference SDK v0.5.0 to check the Gateway's
-TLS key binding and requires GPU evidence for models. Golden Measurements
-are not checked.
+TLS key binding and requires GPU evidence for models. A missing required
+Gateway TLS fingerprint fails the binding check. When a report includes a
+model name, it must match the requested model ID. This checks metadata
+consistency only. Golden Measurements are not checked.
 
 The JSON report records the model IDs selected for that run. If the catalog
 is unavailable, invalid, or contains no matching models, the report marks
