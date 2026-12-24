@@ -1,0 +1,69 @@
+name: Verification reports
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verification-reports-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    name: Check attestations
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      report: ${{ steps.observe.outputs.report }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+      - run: >-
+          python -m pip install --require-hashes --only-binary=:all:
+          -r verifier/requirements.lock
+      - id: verify
+        run: python -m verifier run >/dev/null 2>&1
+      - id: observe
+        if: ${{ !cancelled() && (steps.verify.outcome == 'success' || steps.verify.outcome == 'failure') }}
+        run: |
+          python -c 'import json; print("report=" + json.dumps(json.load(open("out/report.json"))))' >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Publish verification report
+    needs: collect
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.collect.outputs.report != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # Push the validated report to the reports branch.
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+      - name: Prepare validated report
+        id: prepare
+        env:
+          OBSERVATION: ${{ needs.collect.outputs.report }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          python -m verifier.publish >> "$GITHUB_OUTPUT"
+      - name: Push report
+        if: steps.prepare.outputs.commit != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_COMMIT: ${{ steps.prepare.outputs.commit }}
+        run: |
+          git -c credential.helper='!gh auth git-credential' push origin "$REPORT_COMMIT:refs/heads/reports"
