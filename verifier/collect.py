@@ -105,25 +105,35 @@ async def fetch(client, target):
             await asyncio.sleep(1)
 
 
-async def verify_report(target, report, binding):
+async def verify_report(target, report, binding) -> tuple[str, str | None]:
+    """Return a public outcome and the CPU TEE only for verified reports."""
     for attempt in range(2):
         try:
             if target == GATEWAY:
                 verified = await verify_gateway_attestation(report, binding)
                 if verified.tls_binding.kind != "attested":
-                    return "binding_mismatch"
-            else:
-                await verify_model_attestation(report, binding, policy=GPU_REQUIRED)
+                    return "binding_mismatch", None
+                return "verified", "tdx"
+
+            verified = await verify_model_attestation(
+                report, binding, policy=GPU_REQUIRED
+            )
+            if verified.gpu_evidence != "verified":
+                return "missing_gpu", None
+
+            measurements = verified.deployment.runtime_measurements
+            cpu = (
+                "sev-snp" if measurements.snp_launch_measurement is not None else "tdx"
+            )
+            return "verified", cpu
         except VerificationError as error:
             code = failure_code(error)
             if attempt or not error.retryable or code != "unavailable":
-                return code
+                return code, None
             # Retry the same evidence without fetching a replacement report.
             await asyncio.sleep(1)
         except Exception as error:  # noqa: BLE001 - isolate each report
-            return failure_code(error)
-        else:
-            return "verified"
+            return failure_code(error), None
 
 
 async def check_target(client, target):
@@ -137,6 +147,7 @@ async def check_target(client, target):
 
             # Check the entire batch before a slow verification can time out.
             outcomes = [None] * len(reports)
+            cpu_tees = [None] * len(reports)
             if target != GATEWAY:
                 for index, report in enumerate(reports):
                     if report.reported_model_name not in (None, target):
@@ -144,14 +155,16 @@ async def check_target(client, target):
 
             for index, report in enumerate(reports):
                 if outcomes[index] is None:
-                    outcomes[index] = await verify_report(target, report, binding)
+                    outcomes[index], cpu_tees[index] = await verify_report(
+                        target, report, binding
+                    )
     except Exception as error:  # noqa: BLE001 - continue with other targets
         code = failure_code(error)
         if not reports:
             return result(target, [], code)
         # A deadline must not erase completed checks or reduce the denominator.
         outcomes = [outcome or code for outcome in outcomes]
-    return result(target, outcomes)
+    return result(target, outcomes, cpu_tees=cpu_tees)
 
 
 async def collect(revision):

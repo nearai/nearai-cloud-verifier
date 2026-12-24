@@ -32,6 +32,8 @@ def run_with_mock_sdk():
         patch("verifier.collect.verify_model_attestation") as model,
     ):
         gateway.return_value.tls_binding.kind = "attested"
+        model.return_value.gpu_evidence = "verified"
+        model.return_value.deployment.runtime_measurements.snp_launch_measurement = None
         if code == "no_models":
             models.return_value = []
         elif code == "no_reports":
@@ -72,9 +74,11 @@ class VerifierCliTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, expected, proc.stderr)
                 output = Path(directory)
                 report = json.loads((output / "report.json").read_text())
+                self.assertEqual(report["summary"]["status"], status)
+                self.assertIn(f" {status}**", (output / "report.md").read_text())
                 if code == "no_models":
                     self.assertEqual(report["catalog"]["error"], code)
                     self.assertIn("Inconclusive", (output / "report.md").read_text())
                     continue
                 self.assertIn(status, [row["status"] for row in report["targets"]])
-                self.assertIn(f"| {status} |", (output / "report.md").read_text())
+                self.assertIn(f" {status} |", (output / "report.md").read_text())

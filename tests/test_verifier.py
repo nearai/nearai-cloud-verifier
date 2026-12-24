@@ -2,7 +2,7 @@ import asyncio
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, call, patch
+from unittest.mock import DEFAULT, AsyncMock, call, patch
 
 import httpx
 from nearai_inference_sdk import (
@@ -24,6 +24,14 @@ MODELS = ["test/alpha", "test/beta"]
 
 def rejected(code):
     return VerificationError(VerificationFailure(code=code))
+
+
+def verified_model(*, snp=False):
+    measurements = SimpleNamespace(snp_launch_measurement="measured" if snp else None)
+    return SimpleNamespace(
+        gpu_evidence="verified",
+        deployment=SimpleNamespace(runtime_measurements=measurements),
+    )
 
 
 def sdk_response(url, **_):
@@ -86,13 +94,14 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
         self.verify_model = self.enterContext(
             patch("verifier.collect.verify_model_attestation")
         )
+        self.verify_model.return_value = verified_model()
 
     async def test_complete_run_and_public_formats(self):
         self.verify_model.side_effect = [
-            None,
+            DEFAULT,
             rejected("policy.gpu_evidence_required"),
-            None,
-            None,
+            verified_model(snp=True),
+            DEFAULT,
         ]
         with patch("verifier.collect.AttestationClient", return_value=self.client):
             data = await collect(REVISION)
@@ -119,8 +128,31 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
         )
         files = render(data)
         self.assertEqual(validate(json.loads(files["report.json"]), REVISION), data)
-        self.assertIn("Fail | 1/2 | verified, missing_gpu", files["report.md"])
+        self.assertIn(
+            "Gateway | TDX | — | ✅ Bound | 1/1 | ✅ Pass", files["report.md"]
+        )
+        self.assertIn("TDX ×1 | NRAS ×1 | — | 1/2 | ❌ Fail", files["report.md"])
+        self.assertIn(
+            "SEV-SNP ×1 · TDX ×1 | NRAS | — | 2/2 | ✅ Pass", files["report.md"]
+        )
+        self.assertIn("Missing GPU evidence", files["report.md"])
+        self.assertNotIn("verified, verified", files["report.md"])
+        self.assertNotIn("measured", files["report.json"])
+        self.assertEqual(data["summary"]["model_cpu_tees"], {"tdx": 2, "sev-snp": 1})
+        self.assertEqual(data["summary"]["gpu_verified"], 3)
+        self.assertEqual(data["summary"]["reports_verified"], 4)
+        self.assertEqual(data["summary"]["reports_returned"], 5)
+        self.assertEqual(data["summary"]["failed_checks"], 1)
+        self.assertIsNone(data["targets"][1]["hardware"][1])
         self.assertIn("Not checked", files["report.md"])
+
+    async def test_unconfirmed_gpu_cannot_contribute_verified_hardware(self):
+        self.verify_model.return_value.gpu_evidence = "not_provided"
+        row = await check_target(self.client, MODELS[0])
+
+        self.assertEqual(row["status"], "Fail")
+        self.assertEqual(row["hardware"], [None, None])
+        self.assertEqual(row["reports"], ["missing_gpu", "missing_gpu"])
 
     async def test_retry_limit_preserves_other_observations(self):
         fetch = self.client.fetch_model_attestations
@@ -174,7 +206,10 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
         gateway = published["targets"][0]
         self.assertEqual(gateway["status"], "Fail")
         self.assertEqual(gateway["error"], "binding_mismatch")
-        self.assertIn("Gateway | Fail | 0/0 | binding_mismatch", files["report.md"])
+        self.assertIn(
+            "Gateway | Unverified | — | Unverified | 0/0 | ❌ Fail", files["report.md"]
+        )
+        self.assertIn("**Gateway** — Binding mismatch", files["report.md"])
 
     async def test_gateway_transport_and_other_decoder_errors_are_inconclusive(self):
         for error in [OSError(), FetchResponse(status=200, body=b"{}")]:
@@ -204,7 +239,8 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mixed["target"], MODELS[0])
         self.assertEqual(mixed["status"], "Fail")
         self.assertEqual(mixed["reports"], ["verified", "model_mismatch"])
-        self.assertIn("Fail | 1/2 | verified, model_mismatch", files["report.md"])
+        self.assertIn("1/2 | ❌ Fail", files["report.md"])
+        self.assertIn("Model name mismatch", files["report.md"])
         self.assertEqual(unnamed["status"], "Pass")
         self.assertEqual(unnamed["reports"], ["verified"])
         self.assertEqual(self.verify_model.await_count, 2)
@@ -243,7 +279,7 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
         error = VerificationError(
             VerificationFailure(code="quote.collateral_unavailable", retryable=True)
         )
-        self.verify_model.side_effect = [error, None, error, error]
+        self.verify_model.side_effect = [error, DEFAULT, error, error]
 
         with patch("verifier.collect.asyncio.sleep", new_callable=AsyncMock):
             row = await check_target(self.client, MODELS[0])
@@ -261,7 +297,7 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
         error = VerificationError(
             VerificationFailure(code="gpu.attestation_rejected", retryable=True)
         )
-        self.verify_model.side_effect = [error, None]
+        self.verify_model.side_effect = [error, DEFAULT]
 
         row = await check_target(self.client, MODELS[0])
 
@@ -270,7 +306,10 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["status"], "Fail")
 
     async def test_unavailable_evidence_is_not_a_rejection(self):
-        self.verify_model.side_effect = [None, rejected("quote.collateral_unavailable")]
+        self.verify_model.side_effect = [
+            DEFAULT,
+            rejected("quote.collateral_unavailable"),
+        ]
         row = await check_target(self.client, MODELS[0])
 
         self.assertEqual(row["status"], "Inconclusive")

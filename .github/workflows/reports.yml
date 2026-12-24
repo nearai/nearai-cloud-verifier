@@ -22,7 +22,9 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.12'
-      - run: python -m pip install -r verifier/requirements.lock
+      - run: >-
+          python -m pip install --require-hashes --only-binary=:all:
+          -r verifier/requirements.lock
       - id: verify
         run: python -m verifier run >/dev/null 2>&1
       - id: observe
@@ -40,13 +42,23 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.12'
-      - name: Publish validated report
+      - name: Prepare validated report
+        id: prepare
         env:
           OBSERVATION: ${{ needs.collect.outputs.report }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          python -m verifier.publish
+          python -m verifier.publish >> "$GITHUB_OUTPUT"
+      - name: Push report
+        if: steps.prepare.outputs.commit != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_COMMIT: ${{ steps.prepare.outputs.commit }}
+        run: |
+          git -c credential.helper='!gh auth git-credential' push origin "$REPORT_COMMIT:refs/heads/reports"

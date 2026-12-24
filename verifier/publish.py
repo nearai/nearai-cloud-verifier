@@ -1,18 +1,19 @@
-"""Publish a validated observation to the reports branch using only Git and Python."""
+"""Build a validated archive commit using only Git and Python."""
 
 import json
 import os
 import re
-import subprocess
 import tempfile
+from functools import partial
 from pathlib import Path
 
+from .git import git_output
 from .report import render, validate
 
 BRANCH = "refs/heads/reports"
 
 
-def publish(data, run, repo=Path(".")):
+def prepare_report(data, run, repo=Path(".")) -> str | None:
     if not re.fullmatch(r"[0-9]+-[0-9]+", run):
         raise ValueError("Invalid run ID")
 
@@ -20,10 +21,7 @@ def publish(data, run, repo=Path(".")):
     with tempfile.TemporaryDirectory() as directory:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(directory) / "index"))
 
-        def git(*args, content=None):
-            return subprocess.check_output(
-                ["git", *args], cwd=repo, env=env, text=True, input=content
-            ).strip()
+        git = partial(git_output, cwd=repo, env=env)
 
         def add(path, content):
             blob = git("hash-object", "-w", "--stdin", content=content)
@@ -45,7 +43,7 @@ def publish(data, run, repo=Path(".")):
             if previous:
                 if git("show", f"{tip}:{previous}") != files["report.json"].strip():
                     raise ValueError("Run already has a different report")
-                return
+                return None
 
             latest = json.loads(git("show", f"{tip}:latest.json"))
         else:
@@ -61,14 +59,17 @@ def publish(data, run, repo=Path(".")):
             )
 
         tree = git("write-tree")
-        commit = git(
+        return git(
             "commit-tree", tree, *parents, "-m", f"Add verification report {run}"
         )
-        git("push", "--quiet", "origin", f"{commit}:{BRANCH}")
 
 
 if __name__ == "__main__":
-    publish(
+    commit = prepare_report(
         json.loads(os.environ["OBSERVATION"]),
         f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}",
     )
+    if commit:
+        if not re.fullmatch(r"[0-9a-f]{40}", commit):
+            raise ValueError("Invalid report commit")
+        print(f"commit={commit}")

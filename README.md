@@ -19,6 +19,18 @@ below become available after the first report is published.
 Check the observation time first. A report becomes stale two hours after
 the run starts. A gap in the history means there is no new observation.
 
+The summary counts verified reports across the Gateway and all models.
+Each failed or inconclusive report counts once. A target that returns no
+reports counts as one unsuccessful check. Incomplete model discovery adds
+one inconclusive check. Any failure takes precedence over incomplete checks.
+
+The table shows CPU TEE types, GPU attestation (NRAS), and Gateway TLS
+binding. Only verified reports contribute hardware labels. Counts beside
+the labels show how many reports verified on each platform for mixed or
+partially verified batches. A dash means the check does not apply.
+In JSON, each target's `hardware` entries align with its `reports` entries.
+Unverified reports have a null hardware entry.
+
 - **Pass** means every returned report passed all required checks.
 - **Fail** means at least one check rejected the evidence.
 - **Inconclusive** means evidence was unavailable or a check could not finish
@@ -56,7 +68,7 @@ From a Git checkout with Python 3.12, run the following commands.
 
 ```bash
 python3.12 -m venv .venv
-.venv/bin/python -m pip install -r verifier/requirements.lock
+.venv/bin/python -m pip install --require-hashes --only-binary=:all: -r verifier/requirements.lock
 .venv/bin/python -m verifier run
 ```
 

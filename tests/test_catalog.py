@@ -76,7 +76,7 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
                 ),
                 patch(
                     "verifier.collect.check_target",
-                    return_value=result(GATEWAY, ["verified"]),
+                    return_value=result(GATEWAY, ["verified"], cpu_tees=["tdx"]),
                 ) as check,
             ):
                 report = await collect(REVISION)
@@ -84,5 +84,8 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
                 check.assert_awaited_once()
                 self.assertEqual(check.await_args.args[1], GATEWAY)
                 self.assertEqual(report["catalog"]["error"], code)
+                self.assertEqual(report["summary"]["status"], "Inconclusive")
+                self.assertEqual(report["summary"]["inconclusive_checks"], 1)
+                self.assertEqual(report["summary"]["models"], 0)
                 self.assertIn("Inconclusive", render(report)["report.md"])
                 self.assertEqual(validate(report, REVISION), report)
