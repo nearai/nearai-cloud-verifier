@@ -1,30 +1,54 @@
 # NEAR AI Cloud Verifier
 
-[Latest report](https://github.com/nearai/nearai-cloud-verifier/blob/reports/latest.md) · [JSON](https://github.com/nearai/nearai-cloud-verifier/blob/reports/latest.json) · [History](https://github.com/nearai/nearai-cloud-verifier/tree/reports)
+This repository keeps a public, hourly record of attestation checks for the
+NEAR AI Cloud Gateway and NEAR AI's own models running in trusted execution
+environments (TEEs). Attestation provides hardware-signed evidence about the
+environment where a service runs. You can check a model's latest result,
+compare it with earlier runs, or run the verifier yourself without an API
+key or a prompt.
 
-Every hour the Python verifier reads `/v1/models` and checks the Gateway
-and every distinct model listed with `owned_by` set to `nearai`. This covers
-NEAR AI's own TEE models and excludes third-party TEE and Incognito models.
-The verifier uses the NEAR AI Inference SDK v0.5.0 to check the Gateway's
-TLS key binding and requires GPU evidence for models. A missing required
-Gateway TLS fingerprint fails the binding check. When a report includes a
-model name, it must match the requested model ID. This checks metadata
-consistency only. Golden Measurements are not checked.
+## Read the reports
 
-The JSON report records the model IDs selected for that run. If the catalog
-is unavailable, invalid, or contains no matching models, the report marks
-discovery as inconclusive and still shows the Gateway result.
+The `reports` branch stores a dated copy of each published run. The links
+below become available after the first report is published.
 
-Each observation covers only the reports returned during that run. If a
-required service is temporarily unavailable, the verifier retries the same
-report once when the SDK allows it. It never retries rejected evidence.
-Check the observation time and staleness deadline before using a result.
-An observation cannot verify an individual inference response.
+- [Latest report](https://github.com/nearai/nearai-cloud-verifier/blob/reports/latest.md) shows the Gateway and each model, including how many returned reports passed.
+- [Latest JSON](https://github.com/nearai/nearai-cloud-verifier/blob/reports/latest.json) provides the model list, individual outcomes, timestamps, and verifier revision for automated checks.
+- [Report history](https://github.com/nearai/nearai-cloud-verifier/tree/reports) lets you compare runs by date and see when a result changed.
+
+Check the observation time first. A report becomes stale two hours after
+the run starts. A gap in the history means there is no new observation.
 
 - **Pass** means every returned report passed all required checks.
 - **Fail** means at least one check rejected the evidence.
 - **Inconclusive** means evidence was unavailable or a check could not finish
   and no check rejected the evidence.
+
+## What the verifier checks
+
+Each run reads `/v1/models` and checks every distinct model with `owned_by`
+set to `nearai`. This excludes third-party TEE and Incognito models. If the
+catalog is unavailable, invalid, or contains no matching models, the report
+marks discovery as inconclusive and still shows the Gateway result.
+
+The verifier uses the [NEAR AI Inference SDK](https://docs.near.ai/cloud/inference-sdk)
+v0.5.0 ([source](https://github.com/nearai/inference-sdk)).
+
+| Target | Required checks |
+| --- | --- |
+| [Gateway](https://docs.near.ai/cloud/verification/cloud-api/gateway-attestation) | Verify the TDX quote and match the attested TLS key to the live connection. A missing fingerprint fails the check. |
+| [Model service](https://docs.near.ai/cloud/verification/cloud-api/model-attestations) | Verify TDX or SEV-SNP evidence, depending on the CPU. Every model report also requires GPU attestation. |
+
+If a report includes a model name, it must match the requested model ID.
+This checks metadata consistency only. If a required service is temporarily
+unavailable, the verifier retries the same report once when the SDK allows
+it. It never retries rejected evidence.
+
+Each result covers only the evidence returned during that run. The verifier
+does not check Golden Measurements or verify individual inference responses.
+Read the [verification guide](https://docs.near.ai/cloud/verification) to understand
+the evidence, or [verify a response with the SDK](https://docs.near.ai/cloud/verification/verify-with-sdk)
+in your application.
 
 ## Run locally
 
@@ -42,7 +66,6 @@ command exits with code 0 only when discovery succeeds and every target
 passes. Failed and inconclusive checks still produce both reports.
 
 This command replaces the standalone Python and TypeScript tools.
-For application integrations, see the [Inference SDK](https://github.com/nearai/inference-sdk).
 
 ## Run tests
 
