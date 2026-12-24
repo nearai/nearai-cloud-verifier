@@ -8,8 +8,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: verification-reports-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   collect:
+    name: Check attestations
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -33,13 +38,13 @@ jobs:
           python -c 'import json; print("report=" + json.dumps(json.load(open("out/report.json"))))' >> "$GITHUB_OUTPUT"
 
   publish:
+    name: Publish verification report
     needs: collect
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.collect.outputs.report != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    concurrency: verification-report-writes
     permissions:
-      contents: write
+      contents: write # Push the validated report to the reports branch.
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
