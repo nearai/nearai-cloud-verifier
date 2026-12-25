@@ -4,8 +4,9 @@ import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import patch
 
-from verifier.publish import BRANCH, prepare_report
+from verifier.publish import BRANCH, prepare_report, publish_report
 from verifier.report import GATEWAY, observation, result
 
 MODELS = ["test/alpha", "test/beta"]
@@ -23,19 +24,60 @@ class PublicationTests(unittest.TestCase):
         self.git("config", "commit.gpgSign", "false")
         self.git("commit", "--quiet", "--allow-empty", "-m", "Source")
         self.revision = self.git("rev-parse", "HEAD")
-        self.git("init", "--bare", "--quiet", str(self.archive))
+        self.git("init", "--bare", "--quiet", "-b", "reports", str(self.archive))
+        self.archive_git("config", "user.name", "Test")
+        self.archive_git("config", "user.email", "test")
         self.git("remote", "add", "origin", str(self.archive))
 
-    def git(self, *args):
-        return subprocess.check_output(["git", *args], cwd=self.repo, text=True).strip()
+    def git(self, *args, content=None):
+        return subprocess.check_output(
+            ["git", *args], cwd=self.repo, text=True, input=content
+        ).strip()
+
+    def archive_git(self, *args, content=None):
+        return self.git("--git-dir", str(self.archive), *args, content=content)
 
     def read(self, path):
-        return self.git("--git-dir", str(self.archive), "show", "reports:" + path)
+        return self.archive_git("show", "reports:" + path)
+
+    def git_api(self, method, resource, body):
+        """Apply GitHub requests to a local archive, simulating only the signature."""
+        git = self.archive_git
+        if (method, resource) == ("POST", "trees"):
+            if "base_tree" in body:
+                self.assertEqual(body["base_tree"], git("rev-parse", "reports^{tree}"))
+            git("read-tree", body.get("base_tree", "--empty"))
+            for entry in body["tree"]:
+                self.assertEqual(entry["type"], "blob")
+                blob = git("hash-object", "-w", "--stdin", content=entry["content"])
+                git(
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    entry["mode"],
+                    blob,
+                    entry["path"],
+                )
+            return {"sha": git("write-tree")}
+
+        if (method, resource) == ("POST", "commits"):
+            self.assertEqual(set(body), {"tree", "parents", "message"})
+            parents = ["-p", body["parents"][0]] if body["parents"] else []
+            sha = git("commit-tree", body["tree"], *parents, "-m", body["message"])
+            return {"sha": sha, "verification": {"verified": True}}
+
+        if (method, resource) == ("POST", "refs"):
+            self.assertEqual(body["ref"], BRANCH)
+            git("update-ref", BRANCH, body["sha"], "0" * 40)
+        else:
+            self.assertEqual((method, resource), ("PATCH", BRANCH))
+            self.assertIs(body["force"], False)
+            git("update-ref", BRANCH, body["sha"], body["sha"] + "^")
 
     def publish(self, data, run):
-        commit = prepare_report(data, run, self.repo)
-        if commit:
-            self.git("push", "--quiet", "origin", f"{commit}:{BRANCH}")
+        publication = prepare_report(data, run, self.repo)
+        with patch("verifier.publish.git_api", side_effect=self.git_api):
+            publish_report(json.loads(json.dumps(publication)))
 
     def data(self, day, *, models=MODELS, rows=None):
         start = datetime(2026, 1, day, 23, tzinfo=UTC)
@@ -50,7 +92,7 @@ class PublicationTests(unittest.TestCase):
         self.publish(report, "20-1")
         self.publish(report, "20-1")
 
-        self.assertEqual(self.git("rev-list", "--count", "origin/reports"), "1")
+        self.assertEqual(self.archive_git("rev-list", "--count", BRANCH), "1")
         self.assertEqual(json.loads(self.read("2026/01/01/20-1/report.json")), report)
         self.assertIn("2026-01-02T01:00:00Z", self.read("latest.md"))
         self.assertEqual(self.git("status", "--porcelain"), "")
@@ -116,13 +158,35 @@ class PublicationTests(unittest.TestCase):
 
         self.assertEqual(self.git("ls-remote", "origin"), "")
 
-    def test_prepare_only_builds_a_commit(self):
+    def test_prepare_does_not_write_to_github(self):
         report = self.data(1)
 
-        commit = prepare_report(report, "21-1", self.repo)
+        with patch("verifier.publish.git_api") as api:
+            publication = prepare_report(report, "21-1", self.repo)
 
-        self.assertEqual(json.loads(self.git("show", f"{commit}:latest.json")), report)
+        api.assert_not_called()
+        self.assertIsNone(publication["parent"])
+        self.assertIsNone(publication["base_tree"])
+        self.assertEqual(json.loads(publication["files"]["latest.json"]), report)
         self.assertEqual(self.git("ls-remote", "origin"), "")
+
+    def test_unverified_commit_cannot_create_or_update_the_branch(self):
+        for day in (1, 2):
+            publication = prepare_report(self.data(day), f"{day}-1", self.repo)
+            for verification in ({"verified": False}, None, {}, {"verified": "false"}):
+                with (
+                    self.subTest(day=day, verification=verification),
+                    patch("verifier.publish.git_api") as api,
+                ):
+                    api.side_effect = [
+                        {"sha": "a" * 40},
+                        {"sha": "b" * 40, "verification": verification},
+                    ]
+                    with self.assertRaisesRegex(RuntimeError, "signature"):
+                        publish_report(publication)
+
+                    self.assertEqual(api.call_count, 2)
+            self.publish(self.data(day), f"{day}-1")
 
     def test_invalid_summary_and_hardware_are_rejected_before_publication(self):
         report = self.data(1)
@@ -159,6 +223,10 @@ class PublicationTests(unittest.TestCase):
         self.publish(self.data(3), "23-1")
         self.publish(self.data(2), "22-1")
 
+        self.assertEqual(self.archive_git("rev-list", "--count", BRANCH), "3")
+        self.assertEqual(
+            json.loads(self.read("2026/01/01/21-1/report.json")), self.data(1)
+        )
         self.assertIn("2026-01-02T23:00:00Z", self.read("2026/01/02/22-1/report.md"))
         self.assertIn("2026/01/03/23-1", self.read("latest.md"))
         self.assertEqual(json.loads(self.read("latest.json")), self.data(3))
@@ -177,5 +245,5 @@ class PublicationTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 self.publish(report, "25-1")
 
-        self.assertEqual(self.git("rev-list", "--count", "origin/reports"), "1")
+        self.assertEqual(self.archive_git("rev-list", "--count", BRANCH), "1")
         self.assertEqual(json.loads(self.read("latest.json")), self.data(1))
