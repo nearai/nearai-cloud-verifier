@@ -23,12 +23,22 @@ class TargetDiagnostics:
         self.attempt_started = monotonic()
         self.waiting_for_retry = False
 
-    def record(self, outcome, *, report_count=None, retry=False, deadline=False):
+    def record(
+        self,
+        outcome,
+        *,
+        report_count=None,
+        retry=False,
+        deadline=False,
+        sdk_timeout=False,
+    ):
         """Accept only public outcome codes, never SDK exceptions or evidence."""
         if self.stream is None:
             return
         if outcome not in OUTCOMES:
             outcome = "check_error"
+        if sdk_timeout and outcome in INCOMPLETE:
+            outcome = "timeout"
 
         now = monotonic()
         fields = [f"target={self.target}", f"stage={self.stage}"]

@@ -58,6 +58,23 @@ async def discover_models():
                 await asyncio.sleep(1)
 
 
+def has_timeout(error: BaseException | None) -> bool:
+    """Follow SDK and Python exception chains without reading error messages."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        if isinstance(error, (TimeoutError, httpx.TimeoutException)):
+            return True
+        seen.add(id(error))
+
+        cause = error.__cause__
+        if cause is None and isinstance(error, (ApiError, VerificationError)):
+            cause = error.cause
+        if cause is None and not error.__suppress_context__:
+            cause = error.__context__
+        error = cause
+    return False
+
+
 def failure_code(error):
     # SDK messages and details may include data from the response.
     if isinstance(error, TimeoutError):
@@ -104,8 +121,26 @@ async def fetch(client, target, diagnostics):
         except (ApiError, TimeoutError) as error:
             if attempt or (isinstance(error, ApiError) and not error.retryable):
                 raise
-            diagnostics.record(failure_code(error), retry=True)
+            diagnostics.record(
+                failure_code(error), retry=True, sdk_timeout=has_timeout(error)
+            )
             await asyncio.sleep(1)
+
+
+async def verify_once(target, report, binding) -> tuple[str, str | None]:
+    if target == GATEWAY:
+        verified = await verify_gateway_attestation(report, binding)
+        if verified.tls_binding.kind != "attested":
+            return "binding_mismatch", None
+        return "verified", "tdx"
+
+    verified = await verify_model_attestation(report, binding, policy=GPU_REQUIRED)
+    if verified.gpu_evidence != "verified":
+        return "missing_gpu", None
+
+    measurements = verified.deployment.runtime_measurements
+    cpu = "sev-snp" if measurements.snp_launch_measurement is not None else "tdx"
+    return "verified", cpu
 
 
 async def verify_report(
@@ -115,32 +150,23 @@ async def verify_report(
     for attempt in range(2):
         diagnostics.begin("verify", attempt + 1, number)
         try:
-            if target == GATEWAY:
-                verified = await verify_gateway_attestation(report, binding)
-                if verified.tls_binding.kind != "attested":
-                    return "binding_mismatch", None
-                return "verified", "tdx"
-
-            verified = await verify_model_attestation(
-                report, binding, policy=GPU_REQUIRED
-            )
-            if verified.gpu_evidence != "verified":
-                return "missing_gpu", None
-
-            measurements = verified.deployment.runtime_measurements
-            cpu = (
-                "sev-snp" if measurements.snp_launch_measurement is not None else "tdx"
-            )
-            return "verified", cpu
-        except VerificationError as error:
+            code, cpu = await verify_once(target, report, binding)
+        except Exception as error:  # noqa: BLE001 - isolate each report
             code = failure_code(error)
-            if attempt or not error.retryable or code != "unavailable":
+            retry = (
+                attempt == 0
+                and isinstance(error, VerificationError)
+                and error.retryable
+                and code == "unavailable"
+            )
+            diagnostics.record(code, retry=retry, sdk_timeout=has_timeout(error))
+            if not retry:
                 return code, None
             # Retry the same evidence without fetching a replacement report.
-            diagnostics.record(code, retry=True)
             await asyncio.sleep(1)
-        except Exception as error:  # noqa: BLE001 - isolate each report
-            return failure_code(error), None
+        else:
+            diagnostics.record(code)
+            return code, cpu
 
 
 async def check_target(client, target, stream=None):
@@ -171,10 +197,12 @@ async def check_target(client, target, stream=None):
                     outcomes[index], cpu_tees[index] = await verify_report(
                         target, report, binding, diagnostics, index + 1
                     )
-                    diagnostics.record(outcomes[index])
     except Exception as error:  # noqa: BLE001 - continue with other targets
         code = failure_code(error)
-        diagnostics.record(code, deadline=deadline.expired())
+        if deadline.expired():
+            diagnostics.record(code, deadline=True)
+        else:
+            diagnostics.record(code, sdk_timeout=has_timeout(error))
         if not reports:
             return result(target, [], code)
         # A deadline must not erase completed checks or reduce the denominator.

@@ -5,6 +5,7 @@ from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import DEFAULT, AsyncMock, call, patch
 
+import aiohttp
 import httpx
 from nearai_inference_sdk import (
     ApiError,
@@ -289,6 +290,59 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(row["status"], "Inconclusive")
                 self.assertEqual(row["error"], "unavailable")
 
+    async def test_sdk_fetch_timeouts_are_distinct_from_connection_failures(self):
+        for target in (GATEWAY, MODELS[0]):
+            for error_type, outcome in (
+                (aiohttp.ConnectionTimeoutError, "timeout"),
+                (httpx.ReadTimeout, "timeout"),
+                (aiohttp.ClientConnectionError, "unavailable"),
+            ):
+                with (
+                    self.subTest(target=target, error=error_type),
+                    patch(
+                        "nearai_inference_sdk.core.cloud_api.default_fetch",
+                        side_effect=error_type("sensitive"),
+                    ) as transport,
+                    patch("verifier.collect.asyncio.sleep", new_callable=AsyncMock),
+                ):
+                    self.log = StringIO()
+                    row = await check_target(AttestationClient(), target, self.log)
+
+                    self.assertEqual(row["error"], "unavailable")
+                    self.assertEqual(row["status"], "Inconclusive")
+                    self.assertEqual(transport.await_count, 2)
+                    first, last = self.events()
+                    self.assertEqual(first["retry"], "true")
+                    self.assertNotIn("retry", last)
+                    for event in (first, last):
+                        self.assertEqual(event["outcome"], outcome)
+                        if outcome == "timeout":
+                            self.assertEqual(event["source"], "sdk")
+                        else:
+                            self.assertNotIn("source", event)
+                    self.assertNotIn("sensitive", self.log.getvalue())
+
+    async def test_wrapped_verification_timeout_is_scoped_to_one_attempt(self):
+        cause = RuntimeError("sensitive")
+        cause.__cause__ = httpx.ConnectTimeout("sensitive")
+        timeout = VerificationError(
+            VerificationFailure(code="quote.collateral_unavailable", retryable=True),
+            cause=cause,
+        )
+        self.verify_model.side_effect = [timeout, DEFAULT, timeout, timeout]
+
+        with patch("verifier.collect.asyncio.sleep", new_callable=AsyncMock):
+            row = await check_target(self.client, MODELS[0], self.log)
+
+        self.assertEqual(row["reports"], ["verified", "unavailable"])
+        _, first, success, retry, last = self.events()
+        for event in (first, retry, last):
+            self.assertEqual(event["outcome"], "timeout")
+            self.assertEqual(event["source"], "sdk")
+        self.assertEqual(success["outcome"], "verified")
+        self.assertNotIn("source", success)
+        self.assertNotIn("sensitive", self.log.getvalue())
+
     async def test_reported_model_name_must_match_when_present(self):
         with patch(
             "nearai_inference_sdk.core.cloud_api.default_fetch",
@@ -364,15 +418,19 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_rejection_is_never_retried(self):
         error = VerificationError(
-            VerificationFailure(code="gpu.attestation_rejected", retryable=True)
+            VerificationFailure(code="gpu.attestation_rejected", retryable=True),
+            cause=TimeoutError(),
         )
         self.verify_model.side_effect = [error, DEFAULT]
 
-        row = await check_target(self.client, MODELS[0])
+        row = await check_target(self.client, MODELS[0], self.log)
 
         self.assertEqual(self.verify_model.await_count, 2)
         self.assertEqual(row["reports"], ["rejected", "verified"])
         self.assertEqual(row["status"], "Fail")
+        _, rejection, _ = self.events()
+        self.assertEqual(rejection["outcome"], "rejected")
+        self.assertNotIn("source", rejection)
 
     async def test_unavailable_evidence_is_not_a_rejection(self):
         self.verify_model.side_effect = [
