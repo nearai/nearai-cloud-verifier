@@ -64,8 +64,9 @@ class VerifierCliTests(unittest.TestCase):
             ("timeout", "Inconclusive", 1),
         ]:
             with self.subTest(code=code), tempfile.TemporaryDirectory() as directory:
+                options = ["--diagnostics"] if code in ("", "timeout") else []
                 proc = subprocess.run(
-                    [*command, code, "run", "--output", directory],
+                    [*command, code, "run", "--output", directory, *options],
                     check=False,
                     capture_output=True,
                     text=True,
@@ -76,6 +77,26 @@ class VerifierCliTests(unittest.TestCase):
                 report = json.loads((output / "report.json").read_text())
                 self.assertEqual(report["summary"]["status"], status)
                 self.assertIn(f" {status}**", (output / "report.md").read_text())
+                log = output / "diagnostics.log"
+                if options:
+                    events = [
+                        dict(field.split("=", 1) for field in line.split())
+                        for line in log.read_text().splitlines()
+                    ]
+                    check = next(
+                        event
+                        for event in events
+                        if event["target"] == "test/model"
+                        and event["stage"] == "verify"
+                    )
+                    self.assertEqual(check["outcome"], code or "verified")
+                    if code == "timeout":
+                        self.assertEqual(check["source"], "sdk")
+                    self.assertNotIn("elapsed_ms", json.dumps(report))
+                    self.assertNotIn("elapsed_ms", (output / "report.md").read_text())
+                else:
+                    self.assertFalse(log.exists())
+
                 if code == "no_models":
                     self.assertEqual(report["catalog"]["error"], code)
                     self.assertIn("Inconclusive", (output / "report.md").read_text())

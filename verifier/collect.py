@@ -16,6 +16,7 @@ from nearai_inference_sdk import (
     verify_model_attestation,
 )
 
+from .diagnostics import TargetDiagnostics
 from .report import GATEWAY, SDK_VERSION, observation, result, valid_model_id
 
 TARGET_TIMEOUT = 120
@@ -57,6 +58,23 @@ async def discover_models():
                 await asyncio.sleep(1)
 
 
+def has_timeout(error: BaseException | None) -> bool:
+    """Follow SDK and Python exception chains without reading error messages."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        if isinstance(error, (TimeoutError, httpx.TimeoutException)):
+            return True
+        seen.add(id(error))
+
+        cause = error.__cause__
+        if cause is None and isinstance(error, (ApiError, VerificationError)):
+            cause = error.cause
+        if cause is None and not error.__suppress_context__:
+            cause = error.__context__
+        error = cause
+    return False
+
+
 def failure_code(error):
     # SDK messages and details may include data from the response.
     if isinstance(error, TimeoutError):
@@ -89,8 +107,9 @@ def failure_code(error):
     return "rejected"
 
 
-async def fetch(client, target):
+async def fetch(client, target, diagnostics):
     for attempt in range(2):
+        diagnostics.begin("fetch", attempt + 1)
         try:
             if target == GATEWAY:
                 fetched = await client.fetch_gateway_attestation(
@@ -102,64 +121,88 @@ async def fetch(client, target):
         except (ApiError, TimeoutError) as error:
             if attempt or (isinstance(error, ApiError) and not error.retryable):
                 raise
+            diagnostics.record(
+                failure_code(error), retry=True, sdk_timeout=has_timeout(error)
+            )
             await asyncio.sleep(1)
 
 
-async def verify_report(target, report, binding) -> tuple[str, str | None]:
+async def verify_once(target, report, binding) -> tuple[str, str | None]:
+    if target == GATEWAY:
+        verified = await verify_gateway_attestation(report, binding)
+        if verified.tls_binding.kind != "attested":
+            return "binding_mismatch", None
+        return "verified", "tdx"
+
+    verified = await verify_model_attestation(report, binding, policy=GPU_REQUIRED)
+    if verified.gpu_evidence != "verified":
+        return "missing_gpu", None
+
+    measurements = verified.deployment.runtime_measurements
+    cpu = "sev-snp" if measurements.snp_launch_measurement is not None else "tdx"
+    return "verified", cpu
+
+
+async def verify_report(
+    target, report, binding, diagnostics, number
+) -> tuple[str, str | None]:
     """Return a public outcome and the CPU TEE only for verified reports."""
     for attempt in range(2):
+        diagnostics.begin("verify", attempt + 1, number)
         try:
-            if target == GATEWAY:
-                verified = await verify_gateway_attestation(report, binding)
-                if verified.tls_binding.kind != "attested":
-                    return "binding_mismatch", None
-                return "verified", "tdx"
-
-            verified = await verify_model_attestation(
-                report, binding, policy=GPU_REQUIRED
-            )
-            if verified.gpu_evidence != "verified":
-                return "missing_gpu", None
-
-            measurements = verified.deployment.runtime_measurements
-            cpu = (
-                "sev-snp" if measurements.snp_launch_measurement is not None else "tdx"
-            )
-            return "verified", cpu
-        except VerificationError as error:
+            code, cpu = await verify_once(target, report, binding)
+        except Exception as error:  # noqa: BLE001 - isolate each report
             code = failure_code(error)
-            if attempt or not error.retryable or code != "unavailable":
+            retry = (
+                attempt == 0
+                and isinstance(error, VerificationError)
+                and error.retryable
+                and code == "unavailable"
+            )
+            diagnostics.record(code, retry=retry, sdk_timeout=has_timeout(error))
+            if not retry:
                 return code, None
             # Retry the same evidence without fetching a replacement report.
             await asyncio.sleep(1)
-        except Exception as error:  # noqa: BLE001 - isolate each report
-            return failure_code(error), None
+        else:
+            diagnostics.record(code)
+            return code, cpu
 
 
-async def check_target(client, target):
+async def check_target(client, target, stream=None):
     reports = []
     outcomes = []
+    diagnostics = TargetDiagnostics(stream, target, TARGET_TIMEOUT)
+    deadline = asyncio.timeout(TARGET_TIMEOUT)
     try:
-        async with asyncio.timeout(TARGET_TIMEOUT):
-            reports, binding = await fetch(client, target)
+        async with deadline:
+            reports, binding = await fetch(client, target, diagnostics)
             if not reports:
+                diagnostics.record("no_reports")
                 return result(target, [], "no_reports")
+            diagnostics.record("fetched", report_count=len(reports))
 
             # Check the entire batch before a slow verification can time out.
             outcomes = [None] * len(reports)
             cpu_tees = [None] * len(reports)
             if target != GATEWAY:
                 for index, report in enumerate(reports):
+                    diagnostics.begin("model_check", 1, index + 1)
                     if report.reported_model_name not in (None, target):
                         outcomes[index] = "model_mismatch"
+                        diagnostics.record("model_mismatch")
 
             for index, report in enumerate(reports):
                 if outcomes[index] is None:
                     outcomes[index], cpu_tees[index] = await verify_report(
-                        target, report, binding
+                        target, report, binding, diagnostics, index + 1
                     )
     except Exception as error:  # noqa: BLE001 - continue with other targets
         code = failure_code(error)
+        if deadline.expired():
+            diagnostics.record(code, deadline=True)
+        else:
+            diagnostics.record(code, sdk_timeout=has_timeout(error))
         if not reports:
             return result(target, [], code)
         # A deadline must not erase completed checks or reduce the denominator.
@@ -167,7 +210,7 @@ async def check_target(client, target):
     return result(target, outcomes, cpu_tees=cpu_tees)
 
 
-async def collect(revision):
+async def collect(revision, diagnostics=None):
     if version("nearai-inference-sdk") != SDK_VERSION:
         raise RuntimeError("Install the locked verifier dependencies")
     started = datetime.now(UTC)
@@ -185,7 +228,7 @@ async def collect(revision):
 
     async def check(target):
         async with limit:
-            return await check_target(client, target)
+            return await check_target(client, target, diagnostics)
 
     targets = await asyncio.gather(*(check(target) for target in [GATEWAY, *models]))
     return observation(started, revision, models, targets, catalog_error)

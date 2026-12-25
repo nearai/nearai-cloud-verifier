@@ -31,10 +31,12 @@ jobs:
           python -m pip install --require-hashes --only-binary=:all:
           -r verifier/requirements.lock
       - id: verify
-        run: python -m verifier run >/dev/null 2>&1
+        run: python -m verifier run --diagnostics >/dev/null 2>&1
       - id: observe
+        name: Show diagnostics and collect report
         if: ${{ !cancelled() && (steps.verify.outcome == 'success' || steps.verify.outcome == 'failure') }}
         run: |
+          cat out/diagnostics.log
           python -c 'import json; print("report=" + json.dumps(json.load(open("out/report.json"))))' >> "$GITHUB_OUTPUT"
 
   publish:

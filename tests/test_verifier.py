@@ -1,9 +1,11 @@
 import asyncio
 import json
 import unittest
+from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import DEFAULT, AsyncMock, call, patch
 
+import aiohttp
 import httpx
 from nearai_inference_sdk import (
     ApiError,
@@ -71,6 +73,7 @@ def sdk_response(url, **_):
 
 class VerificationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.log = StringIO()
         self.discover = self.enterContext(
             patch("verifier.collect.discover_models", return_value=MODELS)
         )
@@ -95,6 +98,12 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
             patch("verifier.collect.verify_model_attestation")
         )
         self.verify_model.return_value = verified_model()
+
+    def events(self):
+        return [
+            dict(field.split("=", 1) for field in line.split())
+            for line in self.log.getvalue().splitlines()
+        ]
 
     async def test_complete_run_and_public_formats(self):
         self.verify_model.side_effect = [
@@ -183,15 +192,70 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["error"], "no_reports")
         self.verify_model.assert_not_awaited()
 
+    async def test_diagnostic_write_failure_keeps_verification_results(self):
+        with patch.object(self.log, "write", side_effect=OSError()):
+            row = await check_target(self.client, MODELS[0], self.log)
+
+        self.assertEqual(row["reports"], ["verified", "verified"])
+        self.assertEqual(row["status"], "Pass")
+
     async def test_transient_fetch_gets_one_new_request(self):
         error = ApiError(ApiFailure(code="api.transport_failed", retryable=True))
         fetch = self.client.fetch_gateway_attestation
         fetch.side_effect = [error, self.gateway]
         with patch("verifier.collect.asyncio.sleep", new_callable=AsyncMock):
-            row = await check_target(self.client, GATEWAY)
+            row = await check_target(self.client, GATEWAY, self.log)
 
         self.assertEqual(fetch.await_count, 2)
         self.assertEqual(row["status"], "Pass")
+        first, second, verification = self.events()
+        self.assertEqual(first["target"], GATEWAY)
+        self.assertEqual(first["stage"], "fetch")
+        self.assertEqual(first["attempt"], "1")
+        self.assertEqual(first["outcome"], "unavailable")
+        self.assertEqual(first["retry"], "true")
+        self.assertEqual(second["attempt"], "2")
+        self.assertEqual(second["outcome"], "fetched")
+        self.assertEqual(second["reports"], "1")
+        self.assertEqual(verification["attempt"], "1")
+        self.assertEqual(verification["outcome"], "verified")
+
+    async def test_deadline_during_fetch_records_the_active_attempt(self):
+        async def slow_fetch(target):
+            await asyncio.sleep(60)
+
+        self.client.fetch_model_attestations.side_effect = slow_fetch
+        with patch("verifier.collect.TARGET_TIMEOUT", 0.05):
+            row = await check_target(self.client, MODELS[0], self.log)
+
+        self.assertEqual(row["error"], "timeout")
+        self.assertEqual(row["total"], 0)
+        self.verify_model.assert_not_awaited()
+        (event,) = self.events()
+        self.assertEqual(event["target"], MODELS[0])
+        self.assertEqual(event["stage"], "fetch")
+        self.assertEqual(event["attempt"], "1")
+        self.assertEqual(event["outcome"], "timeout")
+        self.assertEqual(event["source"], "target_deadline")
+        self.assertEqual(event["target_timeout_s"], "0.05")
+        self.assertGreater(int(event["elapsed_ms"]), 0)
+        self.assertGreaterEqual(int(event["target_ms"]), int(event["elapsed_ms"]))
+
+    async def test_deadline_during_retry_wait_does_not_claim_another_attempt(self):
+        fetch = self.client.fetch_model_attestations
+        fetch.side_effect = TimeoutError("sensitive")
+        with patch("verifier.collect.TARGET_TIMEOUT", 0.05):
+            row = await check_target(self.client, MODELS[0], self.log)
+
+        self.assertEqual(row["error"], "timeout")
+        fetch.assert_awaited_once()
+        first, deadline = self.events()
+        self.assertEqual(first["source"], "sdk")
+        self.assertEqual(first["retry"], "true")
+        self.assertEqual(deadline["source"], "target_deadline")
+        self.assertEqual(deadline["waiting_for_retry"], "true")
+        self.assertEqual(deadline["attempt"], "1")
+        self.assertNotIn("sensitive", self.log.getvalue())
 
     async def test_missing_gateway_fingerprint_fails_in_published_report(self):
         with patch(
@@ -225,6 +289,59 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
 
                 self.assertEqual(row["status"], "Inconclusive")
                 self.assertEqual(row["error"], "unavailable")
+
+    async def test_sdk_fetch_timeouts_are_distinct_from_connection_failures(self):
+        for target in (GATEWAY, MODELS[0]):
+            for error_type, outcome in (
+                (aiohttp.ConnectionTimeoutError, "timeout"),
+                (httpx.ReadTimeout, "timeout"),
+                (aiohttp.ClientConnectionError, "unavailable"),
+            ):
+                with (
+                    self.subTest(target=target, error=error_type),
+                    patch(
+                        "nearai_inference_sdk.core.cloud_api.default_fetch",
+                        side_effect=error_type("sensitive"),
+                    ) as transport,
+                    patch("verifier.collect.asyncio.sleep", new_callable=AsyncMock),
+                ):
+                    self.log = StringIO()
+                    row = await check_target(AttestationClient(), target, self.log)
+
+                    self.assertEqual(row["error"], "unavailable")
+                    self.assertEqual(row["status"], "Inconclusive")
+                    self.assertEqual(transport.await_count, 2)
+                    first, last = self.events()
+                    self.assertEqual(first["retry"], "true")
+                    self.assertNotIn("retry", last)
+                    for event in (first, last):
+                        self.assertEqual(event["outcome"], outcome)
+                        if outcome == "timeout":
+                            self.assertEqual(event["source"], "sdk")
+                        else:
+                            self.assertNotIn("source", event)
+                    self.assertNotIn("sensitive", self.log.getvalue())
+
+    async def test_wrapped_verification_timeout_is_scoped_to_one_attempt(self):
+        cause = RuntimeError("sensitive")
+        cause.__cause__ = httpx.ConnectTimeout("sensitive")
+        timeout = VerificationError(
+            VerificationFailure(code="quote.collateral_unavailable", retryable=True),
+            cause=cause,
+        )
+        self.verify_model.side_effect = [timeout, DEFAULT, timeout, timeout]
+
+        with patch("verifier.collect.asyncio.sleep", new_callable=AsyncMock):
+            row = await check_target(self.client, MODELS[0], self.log)
+
+        self.assertEqual(row["reports"], ["verified", "unavailable"])
+        _, first, success, retry, last = self.events()
+        for event in (first, retry, last):
+            self.assertEqual(event["outcome"], "timeout")
+            self.assertEqual(event["source"], "sdk")
+        self.assertEqual(success["outcome"], "verified")
+        self.assertNotIn("source", success)
+        self.assertNotIn("sensitive", self.log.getvalue())
 
     async def test_reported_model_name_must_match_when_present(self):
         with patch(
@@ -282,7 +399,7 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
         self.verify_model.side_effect = [error, DEFAULT, error, error]
 
         with patch("verifier.collect.asyncio.sleep", new_callable=AsyncMock):
-            row = await check_target(self.client, MODELS[0])
+            row = await check_target(self.client, MODELS[0], self.log)
 
         self.client.fetch_model_attestations.assert_awaited_once_with(MODELS[0])
         first, second = self.models.attestations
@@ -292,18 +409,28 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(row["reports"], ["verified", "unavailable"])
         self.assertEqual(row["status"], "Inconclusive")
+        checks = [event for event in self.events() if event["stage"] == "verify"]
+        self.assertEqual([event["report"] for event in checks], ["1", "1", "2", "2"])
+        self.assertEqual([event["attempt"] for event in checks], ["1", "2", "1", "2"])
+        self.assertEqual(
+            [event.get("retry") for event in checks], ["true", None, "true", None]
+        )
 
     async def test_rejection_is_never_retried(self):
         error = VerificationError(
-            VerificationFailure(code="gpu.attestation_rejected", retryable=True)
+            VerificationFailure(code="gpu.attestation_rejected", retryable=True),
+            cause=TimeoutError(),
         )
         self.verify_model.side_effect = [error, DEFAULT]
 
-        row = await check_target(self.client, MODELS[0])
+        row = await check_target(self.client, MODELS[0], self.log)
 
         self.assertEqual(self.verify_model.await_count, 2)
         self.assertEqual(row["reports"], ["rejected", "verified"])
         self.assertEqual(row["status"], "Fail")
+        _, rejection, _ = self.events()
+        self.assertEqual(rejection["outcome"], "rejected")
+        self.assertNotIn("source", rejection)
 
     async def test_unavailable_evidence_is_not_a_rejection(self):
         self.verify_model.side_effect = [
@@ -323,23 +450,34 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
 
         self.verify_model.side_effect = check
         with patch("verifier.collect.TARGET_TIMEOUT", 0.05):
-            row = await check_target(self.client, MODELS[0])
+            row = await check_target(self.client, MODELS[0], self.log)
 
         self.assertEqual(row["status"], "Fail")
         self.assertEqual(row["reports"], ["rejected", "timeout"])
         self.assertEqual(row["total"], 2)
+        _, rejection, deadline = self.events()
+        self.assertEqual(rejection["outcome"], "rejected")
+        self.assertEqual(deadline["stage"], "verify")
+        self.assertEqual(deadline["report"], "2")
+        self.assertEqual(deadline["source"], "target_deadline")
 
     async def test_failure_details_stay_private(self):
         self.verify_gateway.side_effect = RuntimeError("sensitive")
         self.verify_model.side_effect = VerificationError(
             VerificationFailure(
-                code="binding.nonce_mismatch", details={"reason": "sensitive"}
+                code="binding.sensitive", details={"reason": "sensitive"}
             )
         )
+        self.models.attestations[1].reported_model_name = "sensitive"
 
         with patch("verifier.collect.AttestationClient", return_value=self.client):
-            data = await collect(REVISION)
+            data = await collect(REVISION, diagnostics=self.log)
 
         self.assertEqual(data["targets"][0]["status"], "Inconclusive")
+        self.assertNotIn("sensitive", self.log.getvalue())
+        self.assertEqual(
+            {event["outcome"] for event in self.events()},
+            {"fetched", "check_error", "binding_mismatch", "model_mismatch"},
+        )
         for content in render(data).values():
             self.assertNotIn("sensitive", content)
