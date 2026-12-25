@@ -1,0 +1,367 @@
+{
+  "schema": 1,
+  "policy": 1,
+  "observed_at": "2026-12-25T10:20:34Z",
+  "stale_after": "2026-12-25T12:20:34Z",
+  "revision": "b78bc311dbfe8e9dcdd959b9bc9d5df1b3a67d9f",
+  "sdk": "0.5.0",
+  "golden_measurements": "Not checked",
+  "summary": {
+    "status": "Pass",
+    "models": 16,
+    "reports_verified": 27,
+    "reports_returned": 27,
+    "failed_checks": 0,
+    "inconclusive_checks": 0,
+    "model_cpu_tees": {
+      "tdx": 18,
+      "sev-snp": 8
+    },
+    "gpu_verified": 26
+  },
+  "catalog": {
+    "models": [
+      "Qwen/Qwen3-Embedding-0.6B",
+      "Qwen/Qwen3-Reranker-0.6B",
+      "Qwen/Qwen3-VL-30B-A3B-Instruct",
+      "Qwen/Qwen3.6-35B-A3B-FP8",
+      "Qwen/Qwen3.8-27B",
+      "Qwen/Qwen3.8-27B-abliterated",
+      "black-forest-labs/FLUX.2-klein-4B",
+      "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "deepseek-ai/DeepSeek-V4.1-Flash-1017-abliterated",
+      "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated",
+      "moonshotai/kimi-k3.1-pro",
+      "moonshotai/kimi-k3.1-pro-abliterated",
+      "openai/privacy-filter",
+      "openai/whisper-large-v3",
+      "z-ai/glm-5.3-flash"
+    ],
+    "error": null
+  },
+  "targets": [
+    {
+      "target": "Gateway",
+      "status": "Pass",
+      "passed": 1,
+      "total": 1,
+      "reports": [
+        "verified"
+      ],
+      "hardware": [
+        {
+          "cpu_tee": "tdx",
+          "tls_binding": "verified"
+        }
+      ],
+      "error": null
+    },
+    {
+      "target": "Qwen/Qwen3-Embedding-0.6B",
+      "status": "Pass",
+      "passed": 1,
+      "total": 1,
+      "reports": [
+        "verified"
+      ],
+      "hardware": [
+        {
+          "cpu_tee": "tdx",
+          "gpu": "nras"
+        }
+      ],
+      "error": null
+    },
+    {
+      "target": "Qwen/Qwen3-Reranker-0.6B",
+      "status": "Pass",
+      "passed": 1,
+      "total": 1,
+      "reports": [
+        "verified"
+      ],
+      "hardware": [
+        {
+          "cpu_tee": "tdx",
+          "gpu": "nras"
+        }
+      ],
+      "error": null
+    },
+    {
+      "target": "Qwen/Qwen3-VL-30B-A3B-Instruct",
+      "status": "Pass",
+      "passed": 1,
+      "total": 1,
+      "reports": [
+        "verified"
+      ],
+      "hardware": [
+        {
+          "cpu_tee": "tdx",
+          "gpu": "nras"
+        }
+      ],
+      "error": null
+    },
+    {
+      "target": "Qwen/Qwen3.6-35B-A3B-FP8",
+      "status": "Pass",
+      "passed": 1,
+      "total": 1,
+      "reports": [
+        "verified"
+      ],
+      "hardware": [
+        {
+          "cpu_tee": "tdx",
+          "gpu": "nras"
+        }
+      ],
+      "error": null
+    },
+    {
+      "target": "Qwen/Qwen3.8-27B",
+      "status": "Pass",
+      "passed": 2,
+      "total": 2,
+      "reports": [
+        "verified",
+        "verified"
+      ],
+      "hardware": [
+        {
+          "cpu_tee": "tdx",
+          "gpu": "nras"
+        },
+        {
+          "cpu_tee": "tdx",
+          "gpu": "nras"
+        }
+      ],
+      "error": null
+    },
+    {
+      "target": "Qwen/Qwen3.8-27B-abliterated",
+      "status": "Pass",
+      "passed": 2,
+      "total": 2,
+      "reports": [
+        "verified",
+        "verified"
+      ],
+      "hardware": [
+        {
+          "cpu_tee": "tdx",
+          "gpu": "nras"
+        },
+        {
+          "cpu_tee": "tdx",
+          "gpu": "nras"
+        }
+      ],
+      "error": null
+    },
+    {
+      "target": "black-forest-labs/FLUX.2-klein-4B",
+      "status": "Pass",
+      "passed": 1,
+      "total": 1,
+      "reports": [
+        "verified"
+      ],
+      "hardware": [
+        {
+          "cpu_tee": "tdx",
+          "gpu": "nras"
+        }
+      ],
+      "error": null
+    },
+    {
+      "target": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "status": "Pass",
+      "passed": 1,
+      "total": 1,
+      "reports": [
+        "verified"
+      ],
+      "hardware": [
+        {
+          "cpu_tee": "tdx",
+          "gpu": "nras"
+        }
+      ],
+      "error": null
+    },
+    {
+      "target": "deepseek-ai/DeepSeek-V4.1-Flash-1017-abliterated",
+      "status": "Pass",
+      "passed": 1,
+      "total": 1,
+      "reports": [
+        "verified"
+      ],
+      "hardware": [
+        {
+          "cpu_tee": "tdx",
+          "gpu": "nras"
+        }
+      ],
+      "error": null
+    },
+    {
+      "target": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "status": "Pass",
+      "passed": 2,
+      "total": 2,
+      "reports": [
+        "verified",
+        "verified"
+      ],
+      "hardware": [
+        {
+          "cpu_tee": "sev-snp",
+          "gpu": "nras"
+        },
+        {
+          "cpu_tee": "sev-snp",
+          "gpu": "nras"
+        }
+      ],
+      "error": null
+    },
+    {
+      "target": "deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated",
+      "status": "Pass",
+      "passed": 2,
+      "total": 2,
+      "reports": [
+        "verified",
+        "verified"
+      ],
+      "hardware": [
+        {
+          "cpu_tee": "sev-snp",
+          "gpu": "nras"
+        },
+        {
+          "cpu_tee": "sev-snp",
+          "gpu": "nras"
+        }
+      ],
+      "error": null
+    },
+    {
+      "target": "moonshotai/kimi-k3.1-pro",
+      "status": "Pass",
+      "passed": 2,
+      "total": 2,
+      "reports": [
+        "verified",
+        "verified"
+      ],
+      "hardware": [
+        {
+          "cpu_tee": "sev-snp",
+          "gpu": "nras"
+        },
+        {
+          "cpu_tee": "sev-snp",
+          "gpu": "nras"
+        }
+      ],
+      "error": null
+    },
+    {
+      "target": "moonshotai/kimi-k3.1-pro-abliterated",
+      "status": "Pass",
+      "passed": 2,
+      "total": 2,
+      "reports": [
+        "verified",
+        "verified"
+      ],
+      "hardware": [
+        {
+          "cpu_tee": "sev-snp",
+          "gpu": "nras"
+        },
+        {
+          "cpu_tee": "sev-snp",
+          "gpu": "nras"
+        }
+      ],
+      "error": null
+    },
+    {
+      "target": "openai/privacy-filter",
+      "status": "Pass",
+      "passed": 1,
+      "total": 1,
+      "reports": [
+        "verified"
+      ],
+      "hardware": [
+        {
+          "cpu_tee": "tdx",
+          "gpu": "nras"
+        }
+      ],
+      "error": null
+    },
+    {
+      "target": "openai/whisper-large-v3",
+      "status": "Pass",
+      "passed": 1,
+      "total": 1,
+      "reports": [
+        "verified"
+      ],
+      "hardware": [
+        {
+          "cpu_tee": "tdx",
+          "gpu": "nras"
+        }
+      ],
+      "error": null
+    },
+    {
+      "target": "z-ai/glm-5.3-flash",
+      "status": "Pass",
+      "passed": 5,
+      "total": 5,
+      "reports": [
+        "verified",
+        "verified",
+        "verified",
+        "verified",
+        "verified"
+      ],
+      "hardware": [
+        {
+          "cpu_tee": "tdx",
+          "gpu": "nras"
+        },
+        {
+          "cpu_tee": "tdx",
+          "gpu": "nras"
+        },
+        {
+          "cpu_tee": "tdx",
+          "gpu": "nras"
+        },
+        {
+          "cpu_tee": "tdx",
+          "gpu": "nras"
+        },
+        {
+          "cpu_tee": "tdx",
+          "gpu": "nras"
+        }
+      ],
+      "error": null
+    }
+  ]
+}
