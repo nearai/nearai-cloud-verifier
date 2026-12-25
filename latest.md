@@ -1,8 +1,8 @@
 # NEAR AI Cloud verification
 
-**✅ Pass** · Models **16** · Reports verified **27/27** · Failed checks **0** · Inconclusive checks **0**
+**✅ Pass** · Models **16** · Reports verified **29/29** · Failed checks **0** · Inconclusive checks **0**
 
-Observed at 2026-12-25T13:20:41Z · Stale after 2026-12-25T15:20:41Z
+Observed at 2026-12-25T14:20:43Z · Stale after 2026-12-25T16:20:43Z
 
 ## Verification results
 
@@ -16,8 +16,8 @@ Observed at 2026-12-25T13:20:41Z · Stale after 2026-12-25T15:20:41Z
 | Qwen/Qwen3.8-27B | TDX | NRAS | — | 2/2 | ✅ Pass |
 | Qwen/Qwen3.8-27B-abliterated | TDX | NRAS | — | 2/2 | ✅ Pass |
 | black-forest-labs/FLUX.2-klein-4B | TDX | NRAS | — | 1/1 | ✅ Pass |
-| deepseek-ai/DeepSeek-V4.1-Flash-1017 | TDX | NRAS | — | 1/1 | ✅ Pass |
-| deepseek-ai/DeepSeek-V4.1-Flash-1017-abliterated | TDX | NRAS | — | 1/1 | ✅ Pass |
+| deepseek-ai/DeepSeek-V4.1-Flash-1017 | TDX | NRAS | — | 2/2 | ✅ Pass |
+| deepseek-ai/DeepSeek-V4.1-Flash-1017-abliterated | TDX | NRAS | — | 2/2 | ✅ Pass |
 | deepseek-ai/DeepSeek-V4.1-Flash-1214 | SEV-SNP | NRAS | — | 2/2 | ✅ Pass |
 | deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated | SEV-SNP | NRAS | — | 2/2 | ✅ Pass |
 | moonshotai/kimi-k3.1-pro | SEV-SNP | NRAS | — | 2/2 | ✅ Pass |
@@ -28,7 +28,7 @@ Observed at 2026-12-25T13:20:41Z · Stale after 2026-12-25T15:20:41Z
 
 ## Coverage
 
-Verified model reports · TDX **18** · SEV-SNP **8** · GPU **26**
+Verified model reports · TDX **20** · SEV-SNP **8** · GPU **28**
 
 Report counts show verified / returned. Hardware labels cover verified reports only.
 A dash means the check does not apply.
@@ -37,4 +37,4 @@ Golden Measurements · Not checked
 
 Verifier `b78bc311dbfe8e9dcdd959b9bc9d5df1b3a67d9f` · SDK 0.5.0 · Policy 1
 
-[Archived JSON](2026/12/25/51791399071-1/report.json)
+[Archived JSON](2026/12/25/51798747576-1/report.json)
