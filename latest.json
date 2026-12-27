@@ -1,23 +1,23 @@
 {
   "schema": 1,
   "policy": 1,
-  "observed_at": "2026-12-27T19:20:38Z",
-  "stale_after": "2026-12-27T21:20:38Z",
+  "observed_at": "2026-12-27T20:20:27Z",
+  "stale_after": "2026-12-27T22:20:27Z",
   "revision": "b78bc311dbfe8e9dcdd959b9bc9d5df1b3a67d9f",
   "sdk": "0.5.0",
   "golden_measurements": "Not checked",
   "summary": {
-    "status": "Inconclusive",
+    "status": "Pass",
     "models": 16,
-    "reports_verified": 27,
+    "reports_verified": 29,
     "reports_returned": 29,
     "failed_checks": 0,
-    "inconclusive_checks": 2,
+    "inconclusive_checks": 0,
     "model_cpu_tees": {
       "tdx": 20,
-      "sev-snp": 6
+      "sev-snp": 8
     },
-    "gpu_verified": 26
+    "gpu_verified": 28
   },
   "catalog": {
     "models": [
@@ -223,37 +223,43 @@
     },
     {
       "target": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
-      "status": "Inconclusive",
-      "passed": 1,
+      "status": "Pass",
+      "passed": 2,
       "total": 2,
       "reports": [
         "verified",
-        "unavailable"
+        "verified"
       ],
       "hardware": [
         {
           "cpu_tee": "sev-snp",
           "gpu": "nras"
         },
-        null
+        {
+          "cpu_tee": "sev-snp",
+          "gpu": "nras"
+        }
       ],
       "error": null
     },
     {
       "target": "deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated",
-      "status": "Inconclusive",
-      "passed": 1,
+      "status": "Pass",
+      "passed": 2,
       "total": 2,
       "reports": [
         "verified",
-        "unavailable"
+        "verified"
       ],
       "hardware": [
         {
           "cpu_tee": "sev-snp",
           "gpu": "nras"
         },
-        null
+        {
+          "cpu_tee": "sev-snp",
+          "gpu": "nras"
+        }
       ],
       "error": null
     },
