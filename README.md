@@ -1,6 +1,6 @@
 # NEAR AI Cloud Verifier
 
-This repository keeps a public, hourly record of attestation checks for the
+This repository keeps a public, daily record of attestation checks for the
 NEAR AI Cloud Gateway and NEAR AI's own models running in trusted execution
 environments (TEEs). Attestation provides hardware-signed evidence about the
 environment where a service runs. You can check a model's latest result,
@@ -9,15 +9,16 @@ key or a prompt.
 
 ## Read the reports
 
-The `reports` branch stores a dated copy of each published run. The links
-below become available after the first report is published.
+The workflow is scheduled for 03:17 UTC each day and can also run manually.
+The `reports` branch stores a dated copy of each published run.
 
 - [Latest report](https://github.com/nearai/nearai-cloud-verifier/blob/reports/latest.md) shows the Gateway and each model, including how many returned reports passed.
 - [Latest JSON](https://github.com/nearai/nearai-cloud-verifier/blob/reports/latest.json) provides the model list, individual outcomes, timestamps, and verifier revision for automated checks.
 - [Report history](https://github.com/nearai/nearai-cloud-verifier/tree/reports) lets you compare runs by date and see when a result changed.
 
-Check the observation time first. A report becomes stale two hours after
-the run starts. A gap in the history means there is no new observation.
+Check the observation time first. Daily reports become stale 25 hours after
+the run starts, allowing an hour for scheduling delays. A gap in the history
+means there is no new observation.
 
 The summary counts verified reports across the Gateway and all models.
 Each failed or inconclusive report counts once. A target that returns no
@@ -44,7 +45,7 @@ catalog is unavailable, invalid, or contains no matching models, the report
 marks discovery as inconclusive and still shows the Gateway result.
 
 The verifier uses the [NEAR AI Inference SDK](https://docs.near.ai/cloud/inference-sdk)
-v0.5.0 ([source](https://github.com/nearai/inference-sdk)).
+v0.6.0 ([source](https://github.com/nearai/inference-sdk)).
 
 | Target | Required checks |
 | --- | --- |
