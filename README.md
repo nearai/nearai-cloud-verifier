@@ -57,6 +57,11 @@ This checks metadata consistency only. If a required service is temporarily
 unavailable, the verifier retries the same report once when the SDK allows
 it. It never retries rejected evidence.
 
+For SEV-SNP reports, the verifier requests certificates and revocation data
+directly from AMD first. If the SDK reports a retryable retrieval failure,
+the verifier uses the NEAR AI Cloud proxy for that report's single retry.
+The SDK verifies the same evidence locally with either source.
+
 Each result covers only the evidence returned during that run. The verifier
 does not check Golden Measurements or verify individual inference responses.
 Read the [verification guide](https://docs.near.ai/cloud/verification) to understand

@@ -10,8 +10,11 @@ from nearai_inference_sdk import (
     NO_ALIASING_HEADER,
     ApiError,
     AttestationClient,
+    CpuVerifiers,
     ModelAttestationPolicy,
+    ModelAttestationVerifiers,
     VerificationError,
+    create_default_amd_cpu_verifier,
     verify_gateway_attestation,
     verify_model_attestation,
 )
@@ -22,6 +25,29 @@ from .report import GATEWAY, SDK_VERSION, observation, result, valid_model_id
 TARGET_TIMEOUT = 120
 MAX_CONCURRENT_TARGETS = 4
 GPU_REQUIRED = ModelAttestationPolicy(gpu_evidence="required")
+AMD_KDS_PROXY = "https://cloud.near.ai/api/proxy/kds"
+
+
+class AmdVerifier:
+    """Select the collateral source for the two attempts of a single report."""
+
+    def __init__(self):
+        self.use_proxy = False
+
+    async def __call__(self, evidence):
+        if self.use_proxy:
+            verify = create_default_amd_cpu_verifier(kds_url=AMD_KDS_PROXY)
+            return await verify(evidence)
+
+        verify = create_default_amd_cpu_verifier()
+        try:
+            return await verify(evidence)
+        except VerificationError as error:
+            # Intel collateral failures use the same code outside this callback.
+            self.use_proxy = (
+                error.retryable and error.failure.code == "quote.collateral_unavailable"
+            )
+            raise
 
 
 def select_models(catalog):
@@ -127,14 +153,19 @@ async def fetch(client, target, diagnostics):
             await asyncio.sleep(1)
 
 
-async def verify_once(target, report, binding) -> tuple[str, str | None]:
+async def verify_once(target, report, binding, amd) -> tuple[str, str | None]:
     if target == GATEWAY:
         verified = await verify_gateway_attestation(report, binding)
         if verified.tls_binding.kind != "attested":
             return "binding_mismatch", None
         return "verified", "tdx"
 
-    verified = await verify_model_attestation(report, binding, policy=GPU_REQUIRED)
+    verified = await verify_model_attestation(
+        report,
+        binding,
+        policy=GPU_REQUIRED,
+        verifiers=ModelAttestationVerifiers(cpu=CpuVerifiers(amd=amd)),
+    )
     if verified.gpu_evidence != "verified":
         return "missing_gpu", None
 
@@ -147,10 +178,11 @@ async def verify_report(
     target, report, binding, diagnostics, number
 ) -> tuple[str, str | None]:
     """Return a public outcome and the CPU TEE only for verified reports."""
+    amd = AmdVerifier()
     for attempt in range(2):
-        diagnostics.begin("verify", attempt + 1, number)
+        diagnostics.begin("verify", attempt + 1, number, amd_proxy=amd.use_proxy)
         try:
-            code, cpu = await verify_once(target, report, binding)
+            code, cpu = await verify_once(target, report, binding, amd)
         except Exception as error:  # noqa: BLE001 - isolate each report
             code = failure_code(error)
             retry = (

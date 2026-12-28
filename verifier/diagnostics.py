@@ -16,10 +16,11 @@ class TargetDiagnostics:
         self.timeout = timeout
         self.started = monotonic()
 
-    def begin(self, stage, attempt, report=None):
+    def begin(self, stage, attempt, report=None, *, amd_proxy=False):
         self.stage = stage
         self.attempt = attempt
         self.report = report
+        self.amd_proxy = amd_proxy
         self.attempt_started = monotonic()
         self.waiting_for_retry = False
 
@@ -44,6 +45,8 @@ class TargetDiagnostics:
         fields = [f"target={self.target}", f"stage={self.stage}"]
         if self.report is not None:
             fields.append(f"report={self.report}")
+        if self.amd_proxy:
+            fields.append("amd_proxy=true")
         if report_count is not None:
             fields.append(f"reports={report_count}")
         fields.extend(

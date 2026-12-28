@@ -17,7 +17,7 @@ from nearai_inference_sdk import (
 )
 from nearai_inference_sdk.utils.fetch import FetchResponse
 
-from verifier.collect import check_target, collect
+from verifier.collect import AMD_KDS_PROXY, check_target, collect
 from verifier.report import GATEWAY, render, validate
 
 REVISION = "a" * 40
@@ -34,6 +34,11 @@ def verified_model(*, snp=False):
         gpu_evidence="verified",
         deployment=SimpleNamespace(runtime_measurements=measurements),
     )
+
+
+async def verify_snp_model(report, binding, *, policy, verifiers):
+    await verifiers.cpu.amd(report)
+    return verified_model(snp=True)
 
 
 def sdk_response(url, **_):
@@ -131,6 +136,9 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
         for verification in self.verify_model.await_args_list:
             self.assertIs(verification.args[1], self.binding)
             self.assertEqual(verification.kwargs["policy"].gpu_evidence, "required")
+            verifiers = verification.kwargs["verifiers"]
+            self.assertIsNone(verifiers.cpu.intel)
+            self.assertIsNone(verifiers.gpu)
 
         self.assertEqual(
             [row["status"] for row in data["targets"]], ["Pass", "Fail", "Pass"]
@@ -410,11 +418,83 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["reports"], ["verified", "unavailable"])
         self.assertEqual(row["status"], "Inconclusive")
         checks = [event for event in self.events() if event["stage"] == "verify"]
+        self.assertTrue(all("amd_proxy" not in event for event in checks))
         self.assertEqual([event["report"] for event in checks], ["1", "1", "2", "2"])
         self.assertEqual([event["attempt"] for event in checks], ["1", "2", "1", "2"])
         self.assertEqual(
             [event.get("retry") for event in checks], ["true", None, "true", None]
         )
+
+    async def test_amd_proxy_is_used_only_for_the_affected_report_retry(self):
+        unavailable = VerificationError(
+            VerificationFailure(code="quote.collateral_unavailable", retryable=True)
+        )
+        direct = AsyncMock(side_effect=[unavailable, None])
+        proxy = AsyncMock()
+        self.verify_model.side_effect = verify_snp_model
+
+        with (
+            patch(
+                "verifier.collect.create_default_amd_cpu_verifier",
+                side_effect=[direct, proxy, direct],
+            ) as factory,
+            patch("verifier.collect.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            row = await check_target(self.client, MODELS[0], self.log)
+
+        first, second = self.models.attestations
+        self.client.fetch_model_attestations.assert_awaited_once_with(MODELS[0])
+        self.assertEqual(
+            factory.call_args_list, [call(), call(kds_url=AMD_KDS_PROXY), call()]
+        )
+        self.assertEqual(direct.await_args_list, [call(first), call(second)])
+        proxy.assert_awaited_once_with(first)
+        self.assertEqual(row["reports"], ["verified", "verified"])
+        self.assertTrue(all(h["cpu_tee"] == "sev-snp" for h in row["hardware"]))
+        proxied = [event for event in self.events() if "amd_proxy" in event]
+        self.assertEqual([(e["report"], e["attempt"]) for e in proxied], [("1", "2")])
+
+    async def test_amd_proxy_failure_does_not_add_another_retry(self):
+        unavailable = VerificationError(
+            VerificationFailure(code="quote.collateral_unavailable", retryable=True)
+        )
+        direct = AsyncMock(side_effect=unavailable)
+        proxy = AsyncMock(
+            side_effect=[unavailable, rejected("quote.verification_failed")]
+        )
+        self.verify_model.side_effect = verify_snp_model
+
+        with (
+            patch(
+                "verifier.collect.create_default_amd_cpu_verifier",
+                side_effect=[direct, proxy, direct, proxy],
+            ) as factory,
+            patch("verifier.collect.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            row = await check_target(self.client, MODELS[0], self.log)
+
+        self.assertEqual(factory.call_count, 4)
+        self.assertEqual(row["reports"], ["unavailable", "rejected"])
+        self.assertEqual(row["hardware"], [None, None])
+        self.assertEqual(row["status"], "Fail")
+
+    async def test_amd_rejection_and_non_retryable_failure_never_use_proxy(self):
+        direct = AsyncMock(
+            side_effect=[
+                rejected("quote.verification_failed"),
+                rejected("quote.collateral_unavailable"),
+            ]
+        )
+        self.verify_model.side_effect = verify_snp_model
+
+        with patch(
+            "verifier.collect.create_default_amd_cpu_verifier", return_value=direct
+        ) as factory:
+            row = await check_target(self.client, MODELS[0], self.log)
+
+        self.assertEqual(factory.call_args_list, [call(), call()])
+        self.assertEqual(row["reports"], ["rejected", "unavailable"])
+        self.assertEqual(row["status"], "Fail")
 
     async def test_rejection_is_never_retried(self):
         error = VerificationError(
@@ -443,7 +523,7 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["reports"], ["verified", "unavailable"])
 
     async def test_deadline_preserves_rejection_and_report_count(self):
-        async def check(report, binding, policy):
+        async def check(report, binding, *, policy, verifiers):
             if report is self.models.attestations[0]:
                 raise rejected("gpu.attestation_rejected")
             await asyncio.sleep(60)
