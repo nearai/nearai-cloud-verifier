@@ -94,7 +94,8 @@ class PublicationTests(unittest.TestCase):
 
         self.assertEqual(self.archive_git("rev-list", "--count", BRANCH), "1")
         self.assertEqual(json.loads(self.read("2026/01/01/20-1/report.json")), report)
-        self.assertIn("2026-01-02T01:00:00Z", self.read("latest.md"))
+        self.assertEqual(report["stale_after"], "2026-01-03T00:00:00Z")
+        self.assertIn(report["stale_after"], self.read("latest.md"))
         self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertEqual(self.git("rev-parse", "HEAD"), self.revision)
 

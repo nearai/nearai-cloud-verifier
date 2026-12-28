@@ -5,7 +5,8 @@ import re
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 
-SDK_VERSION = "0.5.0"
+SDK_VERSION = "0.6.0"
+REPORT_LIFETIME = timedelta(days=1, hours=1)
 POLICY_VERSION = 1
 GATEWAY = "Gateway"
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
@@ -133,7 +134,7 @@ def observation(started, revision, models, targets, catalog_error=None):
         "schema": 1,
         "policy": POLICY_VERSION,
         "observed_at": started.strftime(TIME_FORMAT),
-        "stale_after": (started + timedelta(hours=2)).strftime(TIME_FORMAT),
+        "stale_after": (started + REPORT_LIFETIME).strftime(TIME_FORMAT),
         "revision": revision,
         "sdk": SDK_VERSION,
         "golden_measurements": "Not checked",
