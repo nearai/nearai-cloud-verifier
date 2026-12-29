@@ -2,7 +2,7 @@
 
 **✅ Pass** · Models **16** · Reports verified **29/29** · Failed checks **0** · Inconclusive checks **0**
 
-Observed at 2026-12-28T10:21:07Z · Stale after 2026-12-28T12:21:07Z
+Observed at 2026-12-29T03:31:06Z · Stale after 2026-12-30T04:31:06Z
 
 ## Verification results
 
@@ -35,6 +35,6 @@ A dash means the check does not apply.
 
 Golden Measurements · Not checked
 
-Verifier `b78bc311dbfe8e9dcdd959b9bc9d5df1b3a67d9f` · SDK 0.5.0 · Policy 1
+Verifier `7289ce37776a51e64f76a0623e893d1177cd13f0` · SDK 0.6.0 · Policy 1
 
-[Archived JSON](2026/12/28/52274694942-1/report.json)
+[Archived JSON](2026/12/29/52441501692-1/report.json)
