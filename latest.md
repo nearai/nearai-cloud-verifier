@@ -2,7 +2,7 @@
 
 **✅ Pass** · Models **16** · Reports verified **29/29** · Failed checks **0** · Inconclusive checks **0**
 
-Observed at 2026-12-29T03:31:06Z · Stale after 2026-12-30T04:31:06Z
+Observed at 2026-12-30T03:24:37Z · Stale after 2026-12-31T04:24:37Z
 
 ## Verification results
 
@@ -37,4 +37,4 @@ Golden Measurements · Not checked
 
 Verifier `7289ce37776a51e64f76a0623e893d1177cd13f0` · SDK 0.6.0 · Policy 1
 
-[Archived JSON](2026/12/29/52441501692-1/report.json)
+[Archived JSON](2026/12/30/52670634798-1/report.json)

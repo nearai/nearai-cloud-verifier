@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "policy": 1,
-  "observed_at": "2026-12-29T03:31:06Z",
-  "stale_after": "2026-12-30T04:31:06Z",
+  "observed_at": "2026-12-30T03:24:37Z",
+  "stale_after": "2026-12-31T04:24:37Z",
   "revision": "7289ce37776a51e64f76a0623e893d1177cd13f0",
   "sdk": "0.6.0",
   "golden_measurements": "Not checked",
